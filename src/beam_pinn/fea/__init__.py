@@ -1,0 +1,1 @@
+"""FEA pipeline: Abaqus/CalculiX deck generation, solving, and result parsing."""

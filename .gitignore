@@ -1,0 +1,17 @@
+.idea/
+venv/
+literature/
+
+# FEA outputs (regenerable from decks) and datasets
+runs/
+data/*_runs/
+data/*.h5
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# misc
+.DS_Store

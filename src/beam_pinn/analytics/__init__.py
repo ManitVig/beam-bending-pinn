@@ -1,0 +1,1 @@
+"""Closed-form beam-theory solutions used to validate the FEA pipeline."""

@@ -1,0 +1,1 @@
+"""beam-pinn: FEA-driven dataset + PINN full-field reconstruction of a clamped cantilever."""
