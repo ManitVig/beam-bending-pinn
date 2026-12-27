@@ -4,10 +4,18 @@ from torch import nn
 
 class Model(nn.Module):
     def __init__(self, num_sensors=3, hidden_layers=6, width=30, E=70e9, nu=.30,
-                 L=1., H=.1, t=.01, P_ref=100.):
+                 L=1., H=.1, t=.01, P_ref=100., trainable_weights=False, positional_encoding=False):
         super().__init__()
         self.config = dict(num_sensors=num_sensors, hidden_layers=hidden_layers, width=width,
-                           E=E, nu=nu, L=L, H=H, t=t, P_ref=P_ref)
+                           E=E, nu=nu, L=L, H=H, t=t, P_ref=P_ref, trainable_weights=trainable_weights,
+                           positional_encoding=positional_encoding)
+        self.trainable_weights = trainable_weights
+        self.positional_encoding = positional_encoding
+        if positional_encoding:
+            self.register_buffer('pe_freqs', torch.tensor([2.0 ** k for k in range(8)]))
+        self.loss_names = ('equilibrium', 'constitutive', 'dirichlet', 'neumann', 'sensor', 'field')
+        if trainable_weights:
+            self.log_weights = nn.Parameter(torch.zeros(6))
         self.num_sensors, self.E, self.nu = num_sensors, E, nu
         self.L, self.H, self.t = L, H, t
         I = t * H**3 / 12
@@ -18,7 +26,7 @@ class Model(nn.Module):
         self.register_buffer('sensor_max', torch.full((num_sensors, 3), self.eps_ref))
         self.register_buffer('field_min', torch.tensor([-self.u_ref, -self.u_ref, -self.sigma_ref, -self.sigma_ref, -self.sigma_ref]))
         self.register_buffer('field_max', -self.field_min.clone())
-        dims = [2 + num_sensors * 3] + [width] * hidden_layers + [5]
+        dims = [2 + (4 * len(self.pe_freqs) if positional_encoding else 0) + num_sensors * 3] + [width] * hidden_layers + [5]
         layers = []
         for a, b in zip(dims, dims[1:]):
             layers.append(nn.Linear(a, b))
@@ -48,7 +56,13 @@ class Model(nn.Module):
         sn = self._scale(s, self.sensor_min, self.sensor_max)
         sn = torch.where(self.sensor_max > self.sensor_min, sn, torch.zeros_like(sn)).reshape(1, -1).expand(len(c), -1)
         cn = self._scale(c, c.new_tensor([0., -self.H / 2]), c.new_tensor([self.L, self.H / 2]))
-        y = self._unscale(self.net(torch.cat((cn, sn), -1)), self.field_min, self.field_max)
+        if self.positional_encoding:
+            enc = torch.cat(tuple(torch.sin(torch.pi * f * cn) for f in self.pe_freqs) +
+                            tuple(torch.cos(torch.pi * f * cn) for f in self.pe_freqs), -1)
+            features = torch.cat((cn, enc, sn), -1)
+        else:
+            features = torch.cat((cn, sn), -1)
+        y = self._unscale(self.net(features), self.field_min, self.field_max)
         return y.reshape(*shape, 5)
 
     @staticmethod
@@ -57,11 +71,16 @@ class Model(nn.Module):
 
     def calculate_losses(self, cases, loss_weights=None):
         names = ('equilibrium', 'constitutive', 'dirichlet', 'neumann', 'sensor', 'field')
-        weights = dict.fromkeys(names, 1.)
-        if loss_weights:
-            unknown = set(loss_weights) - set(names)
-            if unknown: raise ValueError(f'unknown loss weight keys: {sorted(unknown)}')
-            weights.update(loss_weights)
+        if self.trainable_weights:
+            if loss_weights:
+                raise ValueError('loss_weights override not allowed with trainable weights')
+            weights = dict(zip(names, torch.softmax(self.log_weights, dim=0) * 6))
+        else:
+            weights = dict.fromkeys(names, 1.)
+            if loss_weights:
+                unknown = set(loss_weights) - set(names)
+                if unknown: raise ValueError(f'unknown loss weight keys: {sorted(unknown)}')
+                weights.update(loss_weights)
         totals = {k: [] for k in names}; field_squared_error = None; field_node_count = 0; G = self.E / (2 * (1 + self.nu)); C = self.E / (1 - self.nu**2)
         for case in cases:
             s = torch.as_tensor(case['sensor_strain'], dtype=self.sensor_min.dtype, device=self.sensor_min.device)
@@ -74,6 +93,8 @@ class Model(nn.Module):
             field_prediction = self(field_coords, s)
             field_scale = field_prediction.new_tensor([self.u_ref, self.u_ref, self.sigma_ref, self.sigma_ref, self.sigma_ref])
             field_error = ((field_prediction - field_targets) / field_scale).square()
+            case_scale = torch.maximum((field_targets[:, :2].abs().amax() / self.u_ref), (field_targets[:, 2:].abs().amax() / self.sigma_ref)).clamp_min(1e-8)
+            field_error = field_error / case_scale.square()
             field_squared_error = field_error.sum() if field_squared_error is None else field_squared_error + field_error.sum()
             field_node_count += field_targets.shape[0]
             out = self(c, s); ux, uy, sx, sy, txy = out.unbind(-1)
@@ -97,6 +118,13 @@ class Model(nn.Module):
         components['field'] = field_squared_error / field_node_count
         components['total'] = sum(weights[k] * components[k] for k in names)
         return components['total'], {'total': components['total'], **components}
+
+    def weight_report(self):
+        if self.trainable_weights:
+            weights = torch.softmax(self.log_weights.detach(), dim=0) * 6
+            return {name: float(weights[i]) for i, name in enumerate(self.loss_names)}
+        weights = dict.fromkeys(self.loss_names, 1.)
+        return {name: float(weights[name]) for name in self.loss_names}
 
     def train_step(self, cases, optimizer, loss_weights=None):
         optimizer.zero_grad(); loss, parts = self.calculate_losses(cases, loss_weights); loss.backward(); optimizer.step()

@@ -223,6 +223,43 @@ the many simulation-only GNN papers.
 
 ---
 
+## 8. Experimental status and frozen baseline (2026-12-26)
+
+All numbers below are validation relative L2 (disp / stress) on the two held-out load
+cases (50 N, 90 N), seed 2026, full-batch Adam + L-BFGS, measured with the runner in
+`~/.hermes/cache/scratch/run_experiments.py` against HDF5 datasets produced by the repo's
+own builder.
+
+**Frozen baseline (e18):** dense mesh (nx=100, ny=10 - the builder's default), 10-load
+spectrum (10-100 N), width 64, fixed unit loss weights with field=3, per-case field
+equalization, 10000 Adam epochs + 300 L-BFGS: **val 0.0042 disp / 0.0627 stress**
+(train 0.0062 / 0.0627).
+
+**Closed levers (each tested against the frozen config, one variable at a time):**
+
+| Lever | Result | Verdict |
+|---|---|---|
+| Coarse (nx20, ny2) -> dense mesh | stress 0.0933 -> 0.0657 at 5k budget; -> 0.0627 at 10k | Biggest single lever. Coarse FEA shear was 13.5% off analytical (Jourawski); dense FEA converged (0.72%). The old 9.3% "floor" was a data artifact. |
+| Samples 8 -> 22 loads | worse at both budgets: e13 0.0103/0.0689 (5k), e19 0.0068/0.0637 (10k) vs e11 0.0084/0.0657, e18 0.0042/0.0627 | Closed. Equalization gives 5-15 N extremes equal weight, diluting mid-range capacity; 10-load spectrum wins. |
+| Schedule 5k -> 10k | disp 0.0084 -> 0.0042; stress 0.0657 -> 0.0627 | Kept. Curve flattens ~10%/1000 epochs at 10k; 20k untested, expected marginal. |
+| Component-level SA-PINN (softmax weights) | field weight collapses to 0.28 (e0) / 0.12 (e15); val worse both times | Rejected. The mechanism starves the data term. |
+| Per-point SA-PINN (paper mechanism, m(lambda)=lambda^2) | e20: 0.0115/0.0965 vs e11 0.0084/0.0657 at matched budget; lambda^2 means show physics terms starved instead (equilibrium 0.28, constitutive 0.16, field 0.58) | Rejected. Second independent mechanism of the same failure: adaptive weighting misallocates capacity away from the term the task needs. SA-PINN family closed with two-mechanism evidence. |
+| Fourier positional encoding (8 octaves) | e4: training collapse, val 0.76/1.00 | Rejected. |
+| AD-derived stress (autograd + Hooke from displacement) | region-resolved post-hoc vs dense FEA truth: head beats AD at mid-span (1.5/23.3 vs 4.4/51.4) and at the traction edge (19.4/22.3 vs 82.5/72.0); tie at clamp (data-limited, both ~100% sxy) | Rejected as stress source. Validates the paper's direct 5-component head + soft constitutive loss design; differentiation amplifies smooth-field error where gradients are sharpest. |
+| MPS (Apple GPU) training | ~3x slower than CPU for this tiny model | Rejected. |
+
+**Load recovery (paper's inverse-problem metric, Go et al. Sec 4.1):** coarse-mesh model
+recovers the tip load to ~5.2% val at 0% noise (FEA-truth floor on that mesh: 7.8%);
+paper reports 0.005-0.009% on a 16,772-node mesh with 100 training cases and 125k s of
+GPU training. At 3% sensor noise our model degrades to ~44-50% val vs the paper's ~2%:
+**noise robustness is the weakest axis** and the most relevant one for a physical
+steel-rule twin. Candidate fixes: noise augmentation with the existing noise_1pct/3pct
+sensor channels; per-point masks failed, so weighting is not the fix - input-side
+robustness is.
+
+**Open:** the graph-operator arm (FUTURE_SCOPE Sec 3) now has a clean target: beat
+0.0627 stress rel-L2 on converged dense data, and improve 3%-noise load recovery.
+
 ## Sources
 
 [1] https://export.arxiv.org/abs/2506.06045 — Würth et al. (2025), Diffusion-Based Hierarchical GNNs for Nonlinear Solid Mechanics (ROBIN)

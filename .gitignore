@@ -2,10 +2,9 @@
 venv/
 literature/
 
-# FEA outputs (regenerable from decks) and datasets
+# FEA run outputs (regenerable from decks); the datasets themselves are tracked
 runs/
 data/*_runs/
-data/*.h5
 
 # Python
 __pycache__/

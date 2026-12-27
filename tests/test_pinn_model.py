@@ -31,6 +31,21 @@ def test_shapes_normalization_checkpoint(tmp_path):
         assert torch.equal(getattr(m, name), getattr(loaded, name))
 
 
+def test_positional_encoding_checkpoint_and_default_width(tmp_path):
+    m = Model(hidden_layers=1, width=8, positional_encoding=True)
+    coords = torch.rand(4, 2)
+    sensors = torch.rand(3, 3)
+    prediction = m(coords, sensors)
+    assert prediction.shape == (4, 5)
+    path = tmp_path / 'encoded.pt'
+    m.save(path)
+    loaded = Model.load(path)
+    assert loaded.config['positional_encoding'] is True
+    assert torch.allclose(prediction, loaded(coords, sensors))
+    baseline = Model()
+    assert baseline.net[0].in_features == 2 + baseline.num_sensors * 3
+
+
 def test_losses_train_and_tensor_shear():
     m = Model(hidden_layers=1, width=8)
     grad = torch.tensor([[0.0, 0.2], [0.0, 0.2]])
@@ -60,3 +75,51 @@ def test_losses_train_and_tensor_shear():
     before = next(m.parameters()).detach().clone()
     m.train_step([case], torch.optim.Adam(m.parameters(), lr=1e-4))
     assert not torch.equal(before, next(m.parameters()).detach())
+
+
+def test_trainable_weights():
+    m = Model(hidden_layers=1, width=8, trainable_weights=True)
+    c = torch.rand(4, 2) * torch.tensor([1., .1])
+    sc = torch.rand(3, 2) * torch.tensor([1., .1])
+    s = torch.zeros(3, 3)
+    case = dict(collocation_coords=c, sensor_coords=sc, sensor_strain=s,
+                clamp_coords=c[:2], traction_coords=c[:2],
+                traction_normals=torch.ones(2, 2), traction_targets=torch.zeros(2, 2),
+                field_coords=c, field_targets=torch.zeros(len(c), 5))
+    _, parts = m.calculate_losses([case])
+    assert set(parts) == {'total', 'equilibrium', 'constitutive', 'dirichlet', 'neumann', 'sensor', 'field'}
+    assert all(torch.isfinite(value) for value in parts.values())
+    w = m.weight_report()
+    assert all(value > 0 for value in w.values())
+    assert abs(sum(w.values()) - 6.0) < 1e-6
+    try:
+        m.calculate_losses([case], loss_weights={'field': 2.})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('loss weight override should raise ValueError')
+    opt = torch.optim.Adam(m.parameters(), lr=1e-3)
+    before = m.log_weights.detach().clone()
+    m.train_step([case], opt)
+    assert not torch.equal(before, m.log_weights.detach())
+
+
+def test_field_case_equalization():
+    m = Model(hidden_layers=1, width=8)
+    orig = m.forward
+    state = {'factor': 1.0}
+    m.forward = lambda coords, s: state['factor'] * orig(coords, s)
+    c = torch.rand(6, 2) * torch.tensor([1., .1])
+    sc = torch.rand(3, 2) * torch.tensor([1., .1])
+    s = torch.zeros(3, 3)
+    targets = torch.randn(6, 5)
+    caseA = dict(collocation_coords=c, sensor_coords=sc, sensor_strain=s,
+                 clamp_coords=c[:2], traction_coords=c[:2],
+                 traction_normals=torch.ones(2, 2), traction_targets=torch.zeros(2, 2),
+                 field_coords=c, field_targets=targets)
+    fa = m.calculate_losses([caseA])[1]['field']
+    state['factor'] = 0.1
+    caseB = dict(caseA, field_targets=0.1 * targets)
+    fb = m.calculate_losses([caseB])[1]['field']
+    assert torch.isclose(fb, fa, rtol=1e-6, atol=1e-12)
+    m.forward = orig
