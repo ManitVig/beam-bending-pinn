@@ -74,6 +74,27 @@ CONFIGS = {
     'e22': dict(dataset='xdense', val_magnitudes=(30.0, 50.0, 70.0, 90.0), device='auto',
                 pe=False, width=64, trainable=False, epochs=10000, lbfgs=300,
                 weights=FROZEN['weights']),
+    # e23: noise-augmented training (cycle 0/1/3% channels), multi-channel evaluation
+    'e23': dict(dataset='xdense', val_magnitudes=(30.0, 50.0, 70.0, 90.0), device='auto',
+                pe=False, width=64, trainable=False, epochs=10000, lbfgs=300,
+                weights=FROZEN['weights'], noise_augment=True,
+                noise_channels=('noise_0pct', 'noise_1pct', 'noise_3pct'),
+                eval_noise_channels=('noise_0pct', 'noise_1pct', 'noise_3pct')),
+    # e24: capacity probe, width 128 (hidden-layer FLOPs 4x e22)
+    'e24': dict(dataset='xdense', val_magnitudes=(30.0, 50.0, 70.0, 90.0), device='auto',
+                pe=False, width=128, trainable=False, epochs=10000, lbfgs=300,
+                weights=FROZEN['weights']),
+    # e27: e22 schedule with cosine lr decay
+    'e27': dict(dataset='xdense', val_magnitudes=(30.0, 50.0, 70.0, 90.0), device='auto',
+                pe=False, width=64, trainable=False, epochs=10000, lbfgs=300,
+                weights=FROZEN['weights'], lr_cosine=True),
+    # SA-PINN long-budget retest at e22's schedule (tests the insufficient-training-time hypothesis)
+    'e25': dict(dataset='xdense', val_magnitudes=(30.0, 50.0, 70.0, 90.0), device='auto',
+                pe=False, width=64, trainable=False, epochs=10000, lbfgs=300,
+                weights=FROZEN['weights'], variant='src/beam_pinn/pinn/model-sapinn.py'),
+    'e26': dict(dataset='xdense', val_magnitudes=(30.0, 50.0, 70.0, 90.0), device='auto',
+                pe=False, width=64, trainable=True, epochs=10000, lbfgs=300,
+                weights=None),
     # per-point SA-PINN (paper mechanism) on dense mesh
     'e20': dict(dataset='dense', device='cpu', pe=False, width=64, trainable=False,
                 epochs=5000, lbfgs=200, weights=FROZEN['weights'], variant='src/beam_pinn/pinn/model-sapinn.py'),
@@ -104,6 +125,10 @@ def split_dataset(path, val_mags=(50.0, 90.0)):
     with h5py.File(path, 'r') as h5:
         train_cases = [load_case(h5, n) for n in train]
         val_cases = [load_case(h5, n) for n in val]
+        chans = ('noise_0pct', 'noise_1pct', 'noise_3pct')
+        for c in train_cases + val_cases:
+            c['sensor_strain_channels'] = {ch: np.asarray(h5[c['name']]['sensors'][ch], dtype=np.float32)
+                                           for ch in chans}
     return train_cases, val_cases
 
 
@@ -116,22 +141,33 @@ def rel_l2(pred, truth):
     return float(np.linalg.norm(pred - truth) / np.linalg.norm(truth))
 
 
-def evaluate(model, device):
+def evaluate(model, device, channels=('noise_0pct',)):
+    """Field rel-L2 per sensor-noise channel; per-case rows for the first channel."""
     out = {}
     per_case = []
     model.eval()
-    for split, cases in (('train', train_cases), ('val', val_cases)):
-        rows = []
-        for c in cases:
-            with torch.no_grad():
-                p = model(torch.as_tensor(c['coords'], dtype=torch.float32, device=device),
-                          torch.as_tensor(c['sensor_strain'], dtype=torch.float32, device=device)).cpu().numpy()
-            d = rel_l2(p[:, :2], c['displacement'])
-            s = rel_l2(p[:, 2:], c['stress'])
-            rows.append((d, s))
-            per_case.append((split, c['name'], round(d, 6), round(s, 6)))
-        out[split] = dict(disp=float(np.mean([r[0] for r in rows])),
-                          stress=float(np.mean([r[1] for r in rows])))
+    all_cases = train_cases + val_cases
+    saved = {c['name']: c['sensor_strain'] for c in all_cases}
+    for ch in channels:
+        for c in all_cases:
+            c['sensor_strain'] = c['sensor_strain_channels'][ch]
+        out_ch = {}
+        for split, cases in (('train', train_cases), ('val', val_cases)):
+            rows = []
+            for c in cases:
+                with torch.no_grad():
+                    p = model(torch.as_tensor(c['coords'], dtype=torch.float32, device=device),
+                              torch.as_tensor(c['sensor_strain'], dtype=torch.float32, device=device)).cpu().numpy()
+                d = rel_l2(p[:, :2], c['displacement'])
+                s = rel_l2(p[:, 2:], c['stress'])
+                rows.append((d, s))
+                if ch == channels[0]:
+                    per_case.append((split, c['name'], round(d, 6), round(s, 6)))
+            out_ch[split] = dict(disp=float(np.mean([r[0] for r in rows])),
+                                 stress=float(np.mean([r[1] for r in rows])))
+        out[ch] = out_ch
+    for c in all_cases:
+        c['sensor_strain'] = saved[c['name']]
     return out, per_case
 
 
@@ -177,10 +213,23 @@ def run(name):
     print(f'[{name}] dataset={dataset} n_train={len(train_cases)} n_val={len(val_cases)} '
           f'nodes/case={n_nodes} width={cfg["width"]} trainable={cfg["trainable"]} '
           f'epochs={epochs} lbfgs={lbfgs_iters}', flush=True)
+    aug_channels = cfg.get('noise_channels') if cfg.get('noise_augment') else None
+    saved_strain = None
+    if aug_channels:
+        saved_strain = {c['name']: c['sensor_strain'] for c in train_cases}
+        print(f'[{name}] noise augmentation cycling {aug_channels} per epoch', flush=True)
+
+    def set_aug(epoch):
+        if aug_channels:
+            ch = aug_channels[epoch % len(aug_channels)]
+            for c in train_cases:
+                c['sensor_strain'] = c['sensor_strain_channels'][ch]
+
     t0 = time.time()
     adam = torch.optim.Adam(model.parameters(), lr=ADAM_LR)
     # 20 warmup epochs count toward the schedule; ETA from their measured cost
     for epoch in range(20):
+        set_aug(epoch)
         adam.zero_grad(set_to_none=True)
         loss, _ = model.calculate_losses(train_cases, weights)
         loss.backward()
@@ -189,11 +238,19 @@ def run(name):
     print(f'[{name}] warmup done: {warm:.2f}s/epoch -> ETA ~{warm * (epochs - 20) / 3600:.2f} h '
           f'(plus ~{warm * lbfgs_iters * 2 / 60:.0f} min L-BFGS)', flush=True)
     t0 = time.time()
+    sched = None
+    if cfg.get('lr_cosine'):
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(adam, T_max=max(epochs - 20, 1),
+                                                           eta_min=ADAM_LR / 100.0)
+        print(f'[{name}] cosine lr decay toward {ADAM_LR / 100.0:.1e}', flush=True)
     for epoch in range(20, epochs):
+        set_aug(epoch)
         adam.zero_grad(set_to_none=True)
         loss, _ = model.calculate_losses(train_cases, weights)
         loss.backward()
         adam.step()
+        if sched is not None:
+            sched.step()
         if (epoch + 1) % 100 == 0 or epoch == 0:
             print(f'[{name}] epoch {epoch+1}/{epochs} total={loss.item():.4e} elapsed={time.time()-t0:.0f}s', flush=True)
     lbfgs = torch.optim.LBFGS(model.parameters(), lr=1., max_iter=lbfgs_iters, line_search_fn='strong_wolfe')
@@ -205,14 +262,27 @@ def run(name):
         return loss
 
     lbfgs.step(closure)
-    metrics, per_case = evaluate(model, device)
-    for split, name, d, s in per_case:
-        print(f'  {split:5s} {name} disp {d:.6f} stress {s:.6f}', flush=True)
+    if saved_strain is not None:
+        for c in train_cases:
+            c['sensor_strain'] = saved_strain[c['name']]
+    ckpt = SCRATCH / f'{name}.pt'
+    model.save(ckpt)
+    print(f'[{name}] checkpoint saved: {ckpt}', flush=True)
+    eval_channels = tuple(cfg.get('eval_noise_channels', ('noise_0pct',)))
+    metrics, per_case = evaluate(model, device, eval_channels)
+    primary = eval_channels[0]
+    for split, cname, d, s in per_case:
+        print(f'  {split:5s} {cname} disp {d:.6f} stress {s:.6f}', flush=True)
+    for ch, mm in metrics.items():
+        print(f'[{name}] {ch}: train {mm["train"]["disp"]:.6f}/{mm["train"]["stress"]:.6f} '
+              f'val {mm["val"]["disp"]:.6f}/{mm["val"]["stress"]:.6f}', flush=True)
     weights_out = {k: round(float(v), 4) for k, v in model.weight_report().items()}
     result = dict(name=name, cfg={k: v for k, v in cfg.items()}, dataset=dataset,
                   n_train=len(train_cases), n_val=len(val_cases),
                   epochs=epochs, lbfgs=lbfgs_iters,
-                  seconds=round(time.time() - t0, 1), weights=weights_out, per_case=per_case, **metrics)
+                  seconds=round(time.time() - t0, 1), weights=weights_out,
+                  per_case=per_case, per_channel=metrics,
+                  train=metrics[primary]['train'], val=metrics[primary]['val'])
     with open(SCRATCH / 'exp_results.jsonl', 'a') as f:
         f.write(json.dumps(result) + '\n')
     print(json.dumps(result), flush=True)

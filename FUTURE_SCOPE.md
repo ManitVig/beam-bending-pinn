@@ -257,8 +257,25 @@ steel-rule twin. Candidate fixes: noise augmentation with the existing noise_1pc
 sensor channels; per-point masks failed, so weighting is not the fix - input-side
 robustness is.
 
+**Update (2026-12-27, GPU runs):** e21s (xdense, 2000/100) confirmed budget-limited wide-split
+training (val 0.0271/0.1116, with the dilution signature). e21 (xdense, 5000/200, CPU 5.9 h) gave
+val 0.0111/0.0581 and a {50,90} subset of 0.00925/0.0591 - better than e13's 0.0103/0.0689 at
+matched budget, so the denser mesh helps at fixed budget, and the dilution signature disappears at
+full budget. e22 (xdense, 10000/300, Colab GPU, 1.75 h - ~6.7x faster than the throttled laptop
+CPU) gave val 0.0069/0.0543 over the four val loads and a {50,90} subset of 0.00535/0.0545:
+**new stress champion** (vs e18's 0.0627) with displacement still marginally behind e18's
+narrow-split 0.0042. **New frozen baseline: e22's config** (xdense (200,20) mesh, 16/4 split at
+30/50/70/90 N, width 64, fixed weights field=3, 10000 Adam + 300 L-BFGS). Val stress is now flat
+across loads (0.0539-0.0546); val displacement still decays with load (0.0094 at 30 N to 0.0034 at
+90 N). Adam oscillation spikes are visible at fixed lr on this point density; cosine decay is an
+untested refinement. Colab workflow: `notebooks/run_experiments.ipynb` clones the repo (datasets
+are tracked since the .gitignore change) and runs any CONFIGS entry on CUDA.
+
 **Open:** the graph-operator arm (FUTURE_SCOPE Sec 3) now has a clean target: beat
-0.0627 stress rel-L2 on converged dense data, and improve 3%-noise load recovery.
+0.054 stress rel-L2 on converged dense data (e22 baseline), and improve 3%-noise load
+recovery (~44-50% val today vs ~2% in the paper). Candidate next runs: noise-augmented
+training cycling the noise_1pct/3pct sensor channels (e23), width-128 capacity probe on
+xdense (e24), and the operator arm itself.
 
 ## Sources
 
