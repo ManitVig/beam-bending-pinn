@@ -195,6 +195,9 @@ publishable given [29] and [28] are recent but incomplete in this exact corner.
 
 1. Weeks 1-2: finish and inspect the current MLP baseline (training run in progress); freeze its
    held-out numbers as the reference-paper-architecture baseline.
+   (DONE 2026-12-27: frozen as e22 - xdense 16/4 split, val 0.0069 disp / 0.0543 stress; the
+   completed ablation table that supersedes weeks 1-2 lives in REPORT.md sec. 4 and sec. 8
+   below.)
 2. Weeks 2-4: implement graph dataset extraction from the HDF5 (mesh → edge list, sensor node
    features) in `src/beam_pinn/`; MeshGraphNets-style baseline GNN, no physics loss.
 3. Weeks 4-6: add discrete divergence + constitutive losses (port P-DivGNN's operator
@@ -253,9 +256,10 @@ recovers the tip load to ~5.2% val at 0% noise (FEA-truth floor on that mesh: 7.
 paper reports 0.005-0.009% on a 16,772-node mesh with 100 training cases and 125k s of
 GPU training. At 3% sensor noise our model degrades to ~44-50% val vs the paper's ~2%:
 **noise robustness is the weakest axis** and the most relevant one for a physical
-steel-rule twin. Candidate fixes: noise augmentation with the existing noise_1pct/3pct
-sensor channels; per-point masks failed, so weighting is not the fix - input-side
-robustness is.
+steel-rule twin. Per-point masks failed, so weighting is not the fix; input-side
+robustness is. Cycling augmentation over the noise_1pct/3pct sensor channels was
+tested (e23) and rejected - see the 2026-12-27 part-2 update below; a fixed-weight
+noise regularizer or multi-task channel training remain untested candidates.
 
 **Update (2026-12-27, GPU runs):** e21s (xdense, 2000/100) confirmed budget-limited wide-split
 training (val 0.0271/0.1116, with the dilution signature). e21 (xdense, 5000/200, CPU 5.9 h) gave
@@ -271,11 +275,78 @@ across loads (0.0539-0.0546); val displacement still decays with load (0.0094 at
 untested refinement. Colab workflow: `notebooks/run_experiments.ipynb` clones the repo (datasets
 are tracked since the .gitignore change) and runs any CONFIGS entry on CUDA.
 
-**Open:** the graph-operator arm (FUTURE_SCOPE Sec 3) now has a clean target: beat
-0.054 stress rel-L2 on converged dense data (e22 baseline), and improve 3%-noise load
-recovery (~44-50% val today vs ~2% in the paper). Candidate next runs: noise-augmented
-training cycling the noise_1pct/3pct sensor channels (e23), width-128 capacity probe on
-xdense (e24), and the operator arm itself.
+**Update (2026-12-27, GPU runs, part 2 - matched-budget verdicts, Colab T4):** e23
+(noise augmentation cycling noise_0/1/3% sensor channels per epoch, otherwise the e22
+config, 1.6 h) gave clean val **0.0126/0.0616** vs e22's 0.0069/0.0543 - worse on both
+axes - and per-channel evaluation of the same checkpoint gave 1% **0.79/4.71** and 3%
+**1.10/7.54**: the net memorizes clean sensor values and extrapolates catastrophically
+off them, so cycling buys no robustness while costing clean accuracy; loss spikes at
+channel switches (0.44 at ep 1800, 0.82 at ep 7500) mark the perturbation. Rejected as
+implemented. e25 (per-point SA-PINN at e22's full 10000/300 budget - the budget-confound
+test) gave val **0.0131/0.1386**, 2.5x worse stress than e22, despite a final training
+loss of 1.3e-4 (~100x below e23's 1.2e-2 and far below e22's plateau): per-point lambda^2
+masks let the model downweight and effectively abandon hard high-gradient points to crush
+training loss - visible in per-case train stress (0.079-0.238) and a starved sensor weight
+(0.09). e26 (component-level SA-PINN, trainable softmax, same budget) kept its weights at
+0.75-1.29 across all six components (near-uniform from init, never discovering the field=3
+optimum) and gave val **0.0151/0.0684**. Budget confound refuted for both variants; the
+family is now closed with three distinct failure signatures (component starvation at short
+budgets e0/e15, hard-point suppression at full budget e25, weight stagnation at full budget
+e26), and the paper's ~35 h RTX-3090 budget does not rescue it: e25/e26 curves are flat
+from ~6-7k epochs.
+
+**Update (2026-12-27, GPU runs, part 3 - capacity and schedule probes, Colab T4):** e24
+ran at width 96 via RUN_CONFIG_OVERRIDE; width 128 OOMs full-batch even on a 16 GB T4
+(true peak ~14.4 GiB - expandable_segments:True recovers the 2.1 GiB of stranded
+fragmentation but does not change the peak), so 96 is the measurable capacity step. e24@96
+gave val **0.0055/0.0539** vs e22's 0.0069/0.0543 at 1.3x epoch cost: displacement improves
+~20% while stress stays flat within 1%, with a small train/val gap (no overfitting
+signature). Capacity 64 -> 96 therefore does not move the stress floor: the ~0.054 val
+stress is a representation limit, not a capacity, data or mesh limit, and the flattening
+64 -> 96 trend makes a width-128 verdict (which free GPUs cannot measure full-batch) low
+value. e27 (cosine lr decay toward 5e-6, otherwise the e22 config) eliminated the
+fixed-lr Adam oscillation spikes - monotonic loss from ~3k epochs to a 1.09e-3 finish -
+but left val tied with e22 (**0.0067/0.0551**): a stability refinement, not an accuracy
+one; adopt only if longer runs need spike suppression.
+
+**Open:** with e23-e27 closed, every scalar lever on the frozen architecture is exhausted
+(mesh density, sample count/split, schedule length, loss weighting, capacity, lr schedule).
+The graph-operator arm (FUTURE_SCOPE Sec 3) now has both a clean target - beat 0.054
+stress rel-L2 on converged dense data (e22 baseline) - and a completed ablation table
+showing no scalar alternative gets there; that negative-result table is itself part of the
+paper framing. The second open axis is input-side robustness: 3%-noise load recovery
+(~44-50% val today vs ~2% in the paper). A regularizer probe (weight decay or val-based
+early stopping) remains a cheap optional check against the e25 overfitting signature.
+
+## 9. Proceeding plan given the completed ablations (added 2026-12-27)
+
+With the scalar ablations closed (REPORT.md sec. 4: mesh, samples, schedule, weighting,
+capacity and lr schedule all rejected at matched budget; frozen baseline e22 = 0.0069 disp /
+0.0543 stress val), the sec. 5-6 plan is re-sequenced as:
+
+1. **P1 - operator arm baseline (next GPU window).** Graph/Fourier operator head on the same
+   xdense 16/4 split and the same rel-L2 metric (configs e30+): MeshGraphNets-style
+   encoder/processor/decoder over the FE mesh graph, no physics loss first, then the discrete
+   divergence penalty of [28]. Success criterion: val stress below 0.054 at equal-or-lower GPU
+   cost; if operators also plateau there, the representation-limit claim of REPORT.md sec. 5.3
+   extends to them and we reposition per sec. 7.
+2. **P2 - noise-robustness arm (parallel, cheap).** e23 showed cycling augmentation destroys
+   clean accuracy and buys nothing; test fixed low-weight sensor-noise regularization and
+   multi-task channel training on the e22 config (e31/e32), evaluated per-channel exactly as
+   e23 was. Target: 3%-noise load recovery toward the paper's ~2% [24] instead of today's
+   ~44-50%.
+3. **P3 - dataset extension.** Extend `build_dataset` for hole-geometry and sensor-placement
+   variants (~40-60 FEA cases) so cross-geometry generalization is measurable per [29]; start
+   the hardware order (steel rule, rosettes, DAQ) per sec. 6 step 5 early - lead time is the
+   only true external dependency.
+4. **P4 - uncertainty heads.** Variational/ensemble output heads per [11][19] on the winning
+   arm; calibration enters the sec. 5 comparison table.
+5. **P5 - paper assembly.** Method paper = P1 + P2 + P4 with P3 hardware as the validation
+   vehicle (sec. 5); the no-hardware fallback remains publishable per sec. 5.
+
+Decision rules: if P1 fails to beat 0.054 stress at matched budget, do not chase architecture
+variants - reposition around UQ plus hardware validation (the sec. 7 move); if P2's 3%
+recovery stays above ~10%, sensor-position optimization becomes the next lever per [7].
 
 ## Sources
 

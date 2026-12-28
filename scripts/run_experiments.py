@@ -77,27 +77,27 @@ CONFIGS = {
     # e23: noise-augmented training (cycle 0/1/3% channels), multi-channel evaluation
     'e23': dict(dataset='xdense', val_magnitudes=(30.0, 50.0, 70.0, 90.0), device='auto',
                 pe=False, width=64, trainable=False, epochs=10000, lbfgs=300,
-                weights=FROZEN['weights'], noise_augment=True,
+                weights=FROZEN['weights'], resume=True, noise_augment=True,
                 noise_channels=('noise_0pct', 'noise_1pct', 'noise_3pct'),
                 eval_noise_channels=('noise_0pct', 'noise_1pct', 'noise_3pct')),
     # e24: capacity probe, width 128 (hidden-layer FLOPs 4x e22)
     'e24': dict(dataset='xdense', val_magnitudes=(30.0, 50.0, 70.0, 90.0), device='auto',
                 pe=False, width=128, trainable=False, epochs=10000, lbfgs=300,
-                weights=FROZEN['weights']),
+                weights=FROZEN['weights'], resume=True),
     # e27: e22 schedule with cosine lr decay
     'e27': dict(dataset='xdense', val_magnitudes=(30.0, 50.0, 70.0, 90.0), device='auto',
                 pe=False, width=64, trainable=False, epochs=10000, lbfgs=300,
-                weights=FROZEN['weights'], lr_cosine=True),
+                weights=FROZEN['weights'], lr_cosine=True, resume=True),
     # SA-PINN long-budget retest at e22's schedule (tests the insufficient-training-time hypothesis)
     'e25': dict(dataset='xdense', val_magnitudes=(30.0, 50.0, 70.0, 90.0), device='auto',
                 pe=False, width=64, trainable=False, epochs=10000, lbfgs=300,
-                weights=FROZEN['weights'], variant='src/beam_pinn/pinn/model-sapinn.py'),
+                weights=FROZEN['weights'], variant='src/beam_pinn/pinn/model-sapinn.py', resume=True),
     'e26': dict(dataset='xdense', val_magnitudes=(30.0, 50.0, 70.0, 90.0), device='auto',
                 pe=False, width=64, trainable=True, epochs=10000, lbfgs=300,
-                weights=None),
+                weights=None, resume=True),
     # per-point SA-PINN (paper mechanism) on dense mesh
     'e20': dict(dataset='dense', device='cpu', pe=False, width=64, trainable=False,
-                epochs=5000, lbfgs=200, weights=FROZEN['weights'], variant='src/beam_pinn/pinn/model-sapinn.py'),
+                epochs=5000, lbfgs=200, weights=FROZEN['weights'], variant='src/beam_pinn/pinn/model-sapinn.py', resume=True),
     # budget + samples control: both dataset, doubled schedule
     'e19': dict(dataset='both', device='cpu', pe=False, width=64, trainable=False,
                 epochs=10000, lbfgs=300, weights=FROZEN['weights']),
@@ -191,6 +191,11 @@ def run(name):
         train_cases, val_cases = split_dataset(DATASETS[dataset], val_mags)
         first = train_cases[0]
         num_sensors = train_cases[0]['sensor_strain'].shape[0]
+    for c in train_cases + val_cases:
+        if 'sensor_strain_channels' not in c:
+            with h5py.File(DATASETS[dataset], 'r') as h5:
+                c['sensor_strain_channels'] = {ch: np.asarray(h5[c['name']]['sensors'][ch], dtype=np.float32)
+                                               for ch in ('noise_0pct', 'noise_1pct', 'noise_3pct')}
     torch.manual_seed(SEED)
     np.random.seed(SEED)
     from beam_pinn.pinn import Model
@@ -213,6 +218,20 @@ def run(name):
     print(f'[{name}] dataset={dataset} n_train={len(train_cases)} n_val={len(val_cases)} '
           f'nodes/case={n_nodes} width={cfg["width"]} trainable={cfg["trainable"]} '
           f'epochs={epochs} lbfgs={lbfgs_iters}', flush=True)
+    # checkpoint-and-resume: periodic saves let a disconnected session continue
+    resume_ckpt = SCRATCH / f'{name}_ckpt.pt'
+    resume_sidecar = SCRATCH / f'{name}_resume.json'
+    start_epoch = 20
+    resumed = False
+    if cfg.get('resume') and resume_sidecar.exists() and resume_ckpt.exists():
+        ck = torch.load(resume_ckpt, map_location=device, weights_only=False)
+        model = ModelCls(**ck['config'])
+        model.load_state_dict(ck['state_dict'])
+        model.to(device)
+        start_epoch = int(json.loads(resume_sidecar.read_text())['epoch'])
+        resumed = True
+        print(f'[{name}] resuming from epoch {start_epoch} ({resume_ckpt})', flush=True)
+
     aug_channels = cfg.get('noise_channels') if cfg.get('noise_augment') else None
     saved_strain = None
     if aug_channels:
@@ -227,23 +246,30 @@ def run(name):
 
     t0 = time.time()
     adam = torch.optim.Adam(model.parameters(), lr=ADAM_LR)
-    # 20 warmup epochs count toward the schedule; ETA from their measured cost
-    for epoch in range(20):
-        set_aug(epoch)
-        adam.zero_grad(set_to_none=True)
-        loss, _ = model.calculate_losses(train_cases, weights)
-        loss.backward()
-        adam.step()
-    warm = (time.time() - t0) / 20.0
-    print(f'[{name}] warmup done: {warm:.2f}s/epoch -> ETA ~{warm * (epochs - 20) / 3600:.2f} h '
-          f'(plus ~{warm * lbfgs_iters * 2 / 60:.0f} min L-BFGS)', flush=True)
+    save_every = cfg.get('save_every', 500)
+    save_every = save_every if isinstance(save_every, int) else 500
+    if resumed:
+        print(f'[{name}] resuming: skipping warmup, starting at epoch {start_epoch}', flush=True)
+    else:
+        # 20 warmup epochs count toward the schedule; ETA from their measured cost
+        for epoch in range(20):
+            set_aug(epoch)
+            adam.zero_grad(set_to_none=True)
+            loss, _ = model.calculate_losses(train_cases, weights)
+            loss.backward()
+            adam.step()
+        warm = (time.time() - t0) / 20.0
+        print(f'[{name}] warmup done: {warm:.2f}s/epoch -> ETA ~{warm * (epochs - 20) / 3600:.2f} h '
+              f'(plus ~{warm * lbfgs_iters * 2 / 60:.0f} min L-BFGS)', flush=True)
     t0 = time.time()
     sched = None
     if cfg.get('lr_cosine'):
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(adam, T_max=max(epochs - 20, 1),
                                                            eta_min=ADAM_LR / 100.0)
+        for _ in range(max(start_epoch - 20, 0)):
+            sched.step()
         print(f'[{name}] cosine lr decay toward {ADAM_LR / 100.0:.1e}', flush=True)
-    for epoch in range(20, epochs):
+    for epoch in range(start_epoch, epochs):
         set_aug(epoch)
         adam.zero_grad(set_to_none=True)
         loss, _ = model.calculate_losses(train_cases, weights)
@@ -251,6 +277,10 @@ def run(name):
         adam.step()
         if sched is not None:
             sched.step()
+        if (epoch + 1) % save_every == 0:
+            model.save(resume_ckpt)
+            resume_sidecar.write_text(json.dumps({'epoch': epoch + 1}))
+            print(f'[{name}] checkpoint+resume marker saved at epoch {epoch + 1}', flush=True)
         if (epoch + 1) % 100 == 0 or epoch == 0:
             print(f'[{name}] epoch {epoch+1}/{epochs} total={loss.item():.4e} elapsed={time.time()-t0:.0f}s', flush=True)
     lbfgs = torch.optim.LBFGS(model.parameters(), lr=1., max_iter=lbfgs_iters, line_search_fn='strong_wolfe')
