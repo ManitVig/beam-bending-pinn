@@ -309,6 +309,37 @@ fixed-lr Adam oscillation spikes - monotonic loss from ~3k epochs to a 1.09e-3 f
 but left val tied with e22 (**0.0067/0.0551**): a stability refinement, not an accuracy
 one; adopt only if longer runs need spike suppression.
 
+**Replica run 1 (2026-12-28, Colab T4, both.h5 20/4 split, 2334 collocation points,
+minmax residual scaling, seed 2026):** 20,000 Adam iterations (iteration cap) + 500 L-BFGS
+closure evals in 15,545 s (~4.3 h). The weight-excluding (unweighted) total fell 1.04e1 ->
+1.72e-3 but did NOT reach the 6e-4 paper gate: **FAILED CONVERGENCE GATE**, reported loudly
+by the runner and recorded in the results row, never silently frozen. Tail decay is ~1.6-1.7x
+per 10k iterations, so the target is roughly one more doubling away (~+15-25k iterations) -
+the gate miss is iteration-limited, not divergent. Periodic loss spikes (unweighted jumping
+to 1e-2..7e-2 near iterations 3600, 12600, 16800, 17200, 19500, each recovering) are the
+lambda gradient-ascent oscillating at the paper's 5e-3; kept for fidelity and noted. Lambda
+means finished above the U[0,100] init (grad 122, const 109, nbc 140, dbc 80, data 71):
+ascent is unbounded above, as documented. L-BFGS dropped the weighted loss 58.5% in 500
+evals and was still descending at max_iter, so it reports converged=False honestly.
+Evaluation numbers (field rel-L2, load recovery) were not captured with this paste; the
+run's checkpoint and resume path now exist (CHECKPOINT_EVERY=2000, RESUME=True) so the
+recommended follow-up - MAX_ADAM_ITERS 40-50k, LBFGS_MAX_ITER 2000 - is disconnect-safe on
+a single or split Colab session.
+
+**Replica run 2 (2026-12-28/29, Kaggle T4, same config as run 1, MAX_ADAM_ITERS 40k,
+LBFGS_MAX_ITER 2000):** the Adam gate MET at iteration 37,501 (weight-excluding total
+5.992e-4 <= 6e-4), confirming run 1's iteration-limited reading (~17.5k extra iterations,
+as predicted). 31,610 s (~8.8 h). The lambda-ascent spikes persisted throughout (largest at
+iteration 35,100: unweighted 2.9e-1, recovered by 35,200) without preventing convergence.
+Lambda means grew further above the U[0,100] init (grad 197, const 145, dbc 165, nbc 221,
+data 92). The L-BFGS stage remained truncated at 2,000 closure evals: weighted loss
+8.85e5 -> 5.56e4 (93.7% relative drop) with converged=False reported honestly - the paper
+refines until convergence, so `continue_lbfgs()` now exists to extend the stage from a
+restored checkpoint and report its own status. The Kaggle session paused before the eval
+cell could run; the notebooks now carry a self-contained recovery cell (checkpoint + seed
+regenerated collocation, no training symbols) so evaluation survives session loss.
+Evaluation numbers for run 2 were not captured at paste time.
+
 **Open:** with e23-e27 closed, every scalar lever on the frozen architecture is exhausted
 (mesh density, sample count/split, schedule length, loss weighting, capacity, lr schedule).
 The graph-operator arm (FUTURE_SCOPE Sec 3) now has both a clean target - beat 0.054

@@ -68,6 +68,8 @@ Standalone: imports torch only. Run
 `python src/beam_pinn/pinn/model-paper-replica.py` for a self-test.
 """
 
+from pathlib import Path
+
 import torch
 from torch import nn
 
@@ -326,7 +328,8 @@ class PaperReplicaModel(nn.Module):
 
 def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e-4,
                         adam_lr=5e-4, lambda_lr=5e-3, lbfgs_max_iter=500, log_every=100,
-                        seed=2026, lbfgs_rel_tol=1e-3, verbose=True):
+                        seed=2026, lbfgs_rel_tol=1e-3, verbose=True,
+                        checkpoint_every=0, resume_path=None):
     """Paper Sec. 4 recipe: Adam(theta, 5e-4) + Adam-ascent(lambda, 5e-3) until the
     weight-excluding total loss <= adam_target, then freeze lambda and L-BFGS on theta.
 
@@ -347,7 +350,27 @@ def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e
     history = []
     adam_converged = False
     adam_iters = 0
-    for it in range(epochs):
+    start_it = 0
+    if checkpoint_every and resume_path is None:
+        raise ValueError('checkpoint_every requires a resume_path')
+    if resume_path is not None and Path(resume_path).exists():
+        ck = torch.load(resume_path, map_location=device, weights_only=False)
+        model.load_state_dict(ck['model'])
+        opt_theta.load_state_dict(ck['opt_theta'])
+        opt_lambda.load_state_dict(ck['opt_lambda'])
+        start_it = int(ck['it']) + 1
+        history = [tuple(h) for h in ck['history']]
+        adam_converged = bool(ck['adam_converged'])
+        adam_iters = int(ck['adam_iters'])
+        frozen = adam_converged
+        if frozen:
+            model.freeze_lambdas()
+        if verbose:
+            print(f'[replica] resuming from checkpoint {resume_path} at iter {start_it}',
+                  flush=True)
+    for it in range(start_it, epochs):
+        if adam_converged:
+            break
         total, parts = model.calculate_losses(train_cases)
         opt_theta.zero_grad(set_to_none=True)
         opt_lambda.zero_grad(set_to_none=True)
@@ -370,6 +393,15 @@ def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e
         if log_every and (it + 1) % log_every == 0 and verbose:
             print(f'[replica] iter {it + 1} total={float(parts["total"].detach()):.4e} '
                   f'unweighted={unw:.4e}', flush=True)
+        if checkpoint_every and (it + 1) % checkpoint_every == 0:
+            torch.save({'model': model.state_dict(),
+                        'opt_theta': opt_theta.state_dict(),
+                        'opt_lambda': opt_lambda.state_dict(),
+                        'it': it, 'history': history,
+                        'adam_converged': adam_converged, 'adam_iters': adam_iters},
+                       resume_path)
+            if verbose:
+                print(f'[replica] checkpoint at iter {it + 1} -> {resume_path}', flush=True)
     if not adam_converged:
         adam_iters = epochs
         model.freeze_lambdas()
@@ -407,6 +439,106 @@ def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e
             'lbfgs_converged': lbfgs_converged, 'lbfgs_evals': len(losses),
             'lbfgs_loss_start': lbfgs_loss_start, 'lbfgs_loss_end': lbfgs_loss_end,
             'lbfgs_rel_drop': drop, 'history': history}
+
+
+def sample_collocation(L, H, n_collocation, seed=2026):
+    """Mesh-independent collocation points, IDENTICAL across load cases (paper Sec. 3.2.1).
+
+    Deterministic in (L, H, n_collocation, seed) so a recovery cell regenerates exactly the
+    points a training run used. Returns a float64 (n_collocation, 2) array.
+    """
+    import numpy as np
+    gen = np.random.default_rng(seed)
+    col = gen.uniform([0.0, -H / 2], [L, H / 2], size=(n_collocation, 2))
+    return col.astype(np.float64)
+
+
+def load_cases(h5_path, names, collocation=None, train_noise='noise_0pct'):
+    """Build case dicts from a CalculiX HDF5 dataset (single source of truth for notebooks).
+
+    Keys per case: name, P, L, H, t, E, nu, sensor_strain (train_noise channel), sensor_coords,
+    field_coords, field_targets, clamp_coords, traction_coords, traction_normals,
+    traction_targets, plus every noise channel. `collocation` (if given) is assigned to every
+    case unchanged; otherwise n_collocation sampling happens in the caller via
+    sample_collocation and passed in, keeping one shared collocation set per run.
+    """
+    import json
+
+    import h5py
+    import numpy as np
+    cases = []
+    with h5py.File(h5_path, 'r') as h5:
+        for name in names:
+            g = h5[name]
+            coords = np.asarray(g['coords'], dtype=np.float64)
+            displacement = np.asarray(g['displacement'], dtype=np.float64)[:, :2]
+            stress = np.asarray(g['stress'], dtype=np.float64)[:, [0, 1, 3]]
+            indices = np.asarray(g['sensors/node_indices'], dtype=np.int64)
+            meta = json.loads(g.attrs['metadata'])
+            if meta['load_type'] != 'point_y':
+                raise ValueError(f"{name}: expected load_type='point_y'")
+            P = float(meta['magnitude_N'])
+            E, nu = float(meta['material']['E']), float(meta['material']['nu'])
+            L, H, t = (float(meta['geometry'][k]) for k in ('L', 'H', 't'))
+            tol = max(L, H) * 1e-9
+            x, y = coords[:, 0], coords[:, 1]
+            clamp = np.isclose(x, 0.0, atol=tol, rtol=0)
+            top = np.isclose(y, H / 2, atol=tol, rtol=0) & (x > tol) & (x < L - tol)
+            bottom = np.isclose(y, -H / 2, atol=tol, rtol=0) & (x > tol) & (x < L - tol)
+            right = np.isclose(x, L, atol=tol, rtol=0) & (np.abs(y) < H / 2 - tol)
+            traction_coords = np.concatenate((coords[top], coords[bottom], coords[right]))
+            normals = np.concatenate((np.tile([0., 1.], (top.sum(), 1)),
+                                      np.tile([0., -1.], (bottom.sum(), 1)),
+                                      np.tile([1., 0.], (right.sum(), 1))))
+            targets = np.zeros((len(traction_coords), 2))
+            targets[-right.sum():, 1] = -P / (t * H)
+            case = {'name': name, 'P': P, 'L': L, 'H': H, 't': t, 'E': E, 'nu': nu,
+                    'sensor_strain': np.asarray(g['sensors/noise_0pct'], dtype=np.float64),
+                    'sensor_coords': coords[indices],
+                    'field_coords': coords, 'field_targets': np.column_stack((displacement, stress)),
+                    'clamp_coords': coords[clamp], 'traction_coords': traction_coords,
+                    'traction_normals': normals, 'traction_targets': targets}
+            for ch in ('noise_0pct', 'noise_1pct', 'noise_3pct'):
+                case[ch] = np.asarray(g['sensors'][ch], dtype=np.float64)
+            case['sensor_strain'] = case[train_noise]
+            if collocation is not None:
+                case['collocation_coords'] = collocation
+            cases.append(case)
+    return cases
+
+
+def continue_lbfgs(model, train_cases, max_iter=2000, rel_tol=1e-3, verbose=True):
+    """Extend the frozen-weight L-BFGS stage from a restored checkpoint.
+
+    The paper refines with L-BFGS until convergence; a session cap can truncate that stage.
+    This resumes it on the same frozen lambdas and reports its own convergence status.
+    """
+    if any(p.requires_grad for p in model.lam_params()):
+        model.freeze_lambdas()
+    losses = []
+
+    def closure():
+        for p in model.theta_params():
+            if p.grad is not None:
+                p.grad = None
+        loss, _ = model.calculate_losses(train_cases)
+        loss.backward()
+        losses.append(float(loss.detach()))
+        return loss
+
+    opt = torch.optim.LBFGS(model.theta_params(), max_iter=max_iter, history_size=100)
+    loss0, _ = model.calculate_losses(train_cases)
+    start = float(loss0.detach())
+    opt.step(closure)
+    end = losses[-1] if losses else start
+    drop = (start - end) / max(abs(start), 1e-30)
+    converged = bool(drop <= rel_tol)
+    if verbose:
+        print(f'[replica] continued L-BFGS ({len(losses)} closure evals); loss '
+              f'{start:.4e} -> {end:.4e} (rel drop {drop:.2e}); converged={converged}',
+              flush=True)
+    return {'lbfgs_converged': converged, 'lbfgs_evals': len(losses),
+            'lbfgs_loss_start': start, 'lbfgs_loss_end': end, 'lbfgs_rel_drop': drop}
 
 
 def load_recovery_from_stress(coords, sxy_edge, thickness, method='simpson'):

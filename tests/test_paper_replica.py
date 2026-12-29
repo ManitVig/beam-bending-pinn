@@ -195,6 +195,60 @@ def test_convergence_gate_reporting():
     assert all(not p.requires_grad for p in model2.lam_params())
 
 
+def test_checkpoint_resume_equivalence(tmp_path):
+    """A resumed run must land on the same parameters as an uninterrupted one."""
+    cases = synthetic_cases(n=1, n_col=16)
+    ck = tmp_path / 'resume.pt'
+    m1 = fitted_model(cases)
+    s1 = pr.train_paper_replica(m1, cases, device='cpu', epochs=10, adam_target=1e-30,
+                                lbfgs_max_iter=2, log_every=0, verbose=False,
+                                checkpoint_every=4, resume_path=str(ck))
+    assert ck.exists()
+    m2 = fitted_model(cases)
+    s2 = pr.train_paper_replica(m2, cases, device='cpu', epochs=10, adam_target=1e-30,
+                                lbfgs_max_iter=2, log_every=0, verbose=False,
+                                checkpoint_every=4, resume_path=str(ck))
+    for p1, p2 in zip(m1.parameters(), m2.parameters()):
+        assert torch.equal(p1.detach(), p2.detach())
+    assert s1['adam_iters'] == s2['adam_iters'] == 10
+    with pytest.raises(ValueError):
+        pr.train_paper_replica(m2, cases, device='cpu', epochs=2, checkpoint_every=4,
+                               resume_path=None, log_every=0, verbose=False)
+
+
+SEED_FIXTURE = 2026
+
+
+def test_collocation_and_load_cases_determinism():
+    """sample_collocation is deterministic; load_cases yields the case keys eval needs."""
+    if not DENSE.exists():
+        pytest.skip('dense dataset not present')
+    c1 = pr.sample_collocation(1.0, 0.1, 64, seed=SEED_FIXTURE)
+    c2 = pr.sample_collocation(1.0, 0.1, 64, seed=SEED_FIXTURE)
+    assert np.array_equal(c1, c2)
+    cases = pr.load_cases(DENSE, ['case_000', 'case_001'], collocation=c1,
+                          train_noise='noise_0pct')
+    assert len(cases) == 2
+    for c in cases:
+        assert np.array_equal(c['collocation_coords'], c1)
+        for key in ('sensor_strain', 'sensor_coords', 'field_coords', 'field_targets',
+                    'clamp_coords', 'traction_coords', 'traction_normals',
+                    'traction_targets', 'noise_3pct', 'P', 't', 'L'):
+            assert key in c
+    noisy = pr.load_cases(DENSE, ['case_000'], collocation=c1, train_noise='noise_3pct')
+    assert np.allclose(noisy[0]['sensor_strain'], noisy[0]['noise_3pct'])
+
+
+def test_continue_lbfgs_runs_and_reports():
+    cases = synthetic_cases(n=1, n_col=16)
+    model = fitted_model(cases)
+    st = pr.continue_lbfgs(model, cases, max_iter=3, rel_tol=1e-3, verbose=False)
+    assert st['lbfgs_evals'] > 0
+    assert isinstance(st['lbfgs_converged'], bool)
+    assert st['lbfgs_loss_start'] > 0
+    assert all(not p.requires_grad for p in model.lam_params())
+
+
 def test_evaluate_replica_shapes_and_clean_channel():
     cases = synthetic_cases()
     model = fitted_model(cases)
