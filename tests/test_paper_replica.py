@@ -257,5 +257,5 @@ def test_evaluate_replica_shapes_and_clean_channel():
     assert len(res['per_case']) == len(cases)
     assert len(res['load_recovery']) == len(cases)
     for name, fp, ft, rel in res['load_recovery']:
-        assert ft == 100.0
+        assert ft == -100.0  # signed: applied tip load acts in -y
         assert rel >= 0.0

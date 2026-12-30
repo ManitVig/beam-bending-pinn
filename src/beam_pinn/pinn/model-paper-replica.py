@@ -236,7 +236,8 @@ class PaperReplicaModel(nn.Module):
             p.requires_grad_(False)
 
     def lambda_report(self):
-        return {k: (float(v.mean()), float(v.min()), float(v.max())) for k, v in self.lambdas.items()}
+        return {k: (float(v.detach().mean()), float(v.detach().min()),
+                    float(v.detach().max())) for k, v in self.lambdas.items()}
 
     # ---------------- losses (Eqs. 11-16; per case, averaged, summed: Sec. 3.1) -------
     def calculate_losses(self, cases):
@@ -589,7 +590,9 @@ def evaluate_replica(model, cases, noise_channel='noise_0pct', quadrature='simps
         edge_coords = coords[right]
         stress = model(edge_coords.to(s.dtype), s)[:, 2:].detach().double()
         f_pred = load_recovery_from_stress(edge_coords, stress, case['t'], quadrature)
-        f_true = float(case['P'])
+        # the applied tip load acts in -y, so the signed edge-traction resultant is -P;
+        # comparing against +P would double every error (sign convention, not physics)
+        f_true = -float(case['P'])
         recovery.append((case['name'], f_pred, f_true, abs(f_pred - f_true) / abs(f_true)))
     pooled = {'disp': (disp_err / disp_truth) ** 0.5,
               'stress': (stress_err / stress_truth) ** 0.5}

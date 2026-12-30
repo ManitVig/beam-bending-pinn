@@ -340,6 +340,21 @@ cell could run; the notebooks now carry a self-contained recovery cell (checkpoi
 regenerated collocation, no training symbols) so evaluation survives session loss.
 Evaluation numbers for run 2 were not captured at paste time.
 
+**Replica evaluation (workstation GTX 1650S, run-2 weights, eval-only, 2026-12-29):** clean
+held-out (both.h5, 30/50/70/90 N) pooled rel-L2 **0.0293 disp / 0.0805 stress** (per-case
+0.0104-0.0506 / 0.0632-0.1195). With 3% sensor noise: 5.79 / 23.92 - the clean-trained
+replica is NOT input-noise robust, the same verdict as extended-arch e23 and the standing
+motivation for FUTURE_SCOPE P2. Load recovery after the sign-convention fix (the signed
+edge-traction resultant is -P because the tip load acts in -y; the first workstation row
+compared against +P and doubled every error): **5.7 / 12.7 / 11.0 / 8.5%** at 0% noise
+(magnitudes within 6-13% of the applied loads), versus the paper's 0.005-0.009% and the
+extended-arch coarse model's ~5.2% - same order, far from the paper. Field metrics are worse
+than extended-arch e22 (0.0069/0.0543 on the same held-out magnitudes): the supervised field
+loss the paper omits is doing real work on this geometry, and the paper-faithful variant pays
+that price. Cross-device reproducibility: 1650S gated at 37,515 Adam iterations vs the T4's
+37,501, and final lambda means agree within ~0.5% (196.6/145.5/164.8/220.9/91.4 vs
+197.1/145.2/164.6/220.8/91.5).
+
 **Open:** with e23-e27 closed, every scalar lever on the frozen architecture is exhausted
 (mesh density, sample count/split, schedule length, loss weighting, capacity, lr schedule).
 The graph-operator arm (FUTURE_SCOPE Sec 3) now has both a clean target - beat 0.054
