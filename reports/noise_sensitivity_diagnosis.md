@@ -17,7 +17,7 @@ error); the script now warns and flags this, and the production-checkpoint comma
 | # | Hypothesis | Verdict | Evidence |
 |---|---|---|---|
 | H1 | Noisy inputs leave the training normalization box (distribution shift) | **Supported (structural)** | §2: 30.6% of noisy val features outside [−1,1]; max \|normalized noisy\| = 40.0; clean outside = 0.0 |
-| H2 | Model is intrinsically sensitive to sensor perturbations | **Not established on available checkpoint** | §3: C/D collapse onto the diagnostic ckpt's own untrained clean baseline; Jacobian numbers indicative only; re-run on production ckpt (§8) |
+| H2 | Model is intrinsically sensitive to sensor perturbations | **Confirmed on the production checkpoint, as a secondary amplifier** | §3: amp_disp ≈ 236 and amp_stress ≈ 1579 at a 3%-RMS perturbation; but in-box signal-relative noise (models B/D) only degrades error 1.3–3.6×, so sensitivity is real yet the εxy channel dominates |
 | H3 | The noise definition is excessively aggressive per component | **Supported as amplifier** | §2: same σ = 3%×global-RMS for all 9 features ⇒ 0.8% of exx signal at sensor 0 but ~2500% of exy signal |
 | H4 | Training/convergence issue causes the noise fragility | **Not supported as primary cause** | §4: L-BFGS non-convergence is real but orthogonal; shift mechanisms exist independently of optimality |
 
@@ -50,19 +50,40 @@ normalization stretches that near-constant 2.7e-8-wide range to [−1, 1], so a 
 secondary shift source (0.28 of its std). "3% noise" is therefore not 3% per feature: it is
 0.8% of exx signal but ~2500% of exy signal.
 
-## 3. Sensitivity (diagnostics C) — validity caveat
+## 3. Sensitivity and noise-model decomposition (diagnostics C, D) — production checkpoint
 
-On the diagnostic checkpoint, clean pooled disp = 0.8733 (gate `cap_reached`, unweighted
-1e-2), so every noise-model score in `noise_model_comparison.csv` (0.86–1.13) sits on its own
-untrained baseline: the comparison has no discriminative power here, and the script now emits
-`[diag] WARNING: clean pooled disp ... too high` plus `diagnostics_cd_discriminative: false`
-in `diagnosis_summary.json`. The Jacobian report (`noise_jacobian_report.json`) on this
-checkpoint gives rel_gain ≈ 873–993 and exy-column norms ~1e14 vs exx ~1e11 — directionally
-alarming but reflective of a partially trained net; it must be re-measured on the production
-checkpoint (§8) before any claim about intrinsic sensitivity. On the production checkpoint the
-observed collapse (clean 0.0156 → 3% noise 5.79) is consistent with H1 dominating plus some
-H2 amplification; the decomposition (shift vs sensitivity) is exactly what C/D on that
-checkpoint resolve.
+Run on the trained production checkpoint (clean baseline 0.0156 / 0.0737, so the comparison
+is discriminative; `diagnostics_cd_discriminative: true`). Pooled errors, mean over 5 fixed
+seeds (A_stored is the single stored channel; A_global_rms varies realization-to-realization,
+disp 1.62–16.31, so its mean is quoted with that spread in mind):
+
+| noise model | exy σ (abs) | exx σ (abs) | in-box frac | disp | stress | load rel |
+|---|---|---|---|---|---|---|
+| clean | 0 | 0 | 1.00 | 0.0156 | 0.0737 | ~0.07–0.11 |
+| A stored / global RMS | 2.2e-7 (25× std) | 2.3–5.4e-7 | 0.69–0.72 | 5.56 / 6.37 (1.6–16.3) | 28.0 / 38.3 (8.6–101.8) | 231 / 74–587 |
+| B train-std (3%/comp) | 2.3e-10 | 6.2–9.3e-7 | 1.00 | 0.056 (0.037–0.087) | 0.189 (0.124–0.236) | 0.14–0.55 |
+| C train-range (3%/comp) | ~1.0e-9 | 1.9–3.5e-6 | 0.94–0.97 | 0.338 (0.223–0.395) | 1.226 (0.835–1.538) | 0.77–2.05 |
+| D multiplicative 3% | ~4.5e-10 | 5.3e-7–1.7e-6 | 1.00 | 0.025 (0.019–0.035) | 0.096 (0.071–0.121) | 0.08–0.23 |
+
+Decomposition. B perturbs exx **more** than A does (6–9e-7 vs 2.3e-7) while keeping exy clean
+and every feature in-box, yet scores 100× better than A (0.056 vs 5.6–6.4). C perturbs exx
+~10× more than A and exy ~200× less, scoring 0.34 vs A's 6.4. The catastrophe therefore lives
+almost entirely in the **exy direction**: min–max normalization divides the 2.7e-8-wide exy
+range into the network input, so the physical-space Jacobian gain on exy is ~1e14 per unit
+strain vs ~1e11 for exx (~3000×, `noise_jacobian_report.json`), and A's σ of 2.2e-7 is 25×
+that feature's entire training std. Any perturbation of exy is multiplied by that gain before
+the network even sees it.
+
+Intrinsic sensitivity is real but secondary: with everything in-box and signal-relative
+(B/D), error still degrades 1.3–3.6× over clean (disp 0.016 → 0.025–0.056), and at the
+3%-of-RMS finite-perturbation level the field moves ~236× (disp) / ~1579× (stress) its own
+relative size per unit relative input change (`diag_c_amp_at_3pct`). So the model is not
+locally flat; it is merely not the dominant failure mode.
+
+Historical note: the same script run on the reduced-budget local checkpoint (clean 0.8733)
+produced non-discriminative C/D rows (every model ≈ its own untrained baseline); the script
+now warns and flags that case (`diagnostics_cd_discriminative: false`) so it cannot be
+misread.
 
 ## 4. L-BFGS convergence audit (task §7)
 
@@ -77,7 +98,9 @@ are reported separately from optimizer iterations. Unit-tested
 (`test_lbfgs_convergence_status_classification`).
 
 Dynamic audit (`lbfgs_convergence_report.json`): diagnostic ckpt grad_inf = 2.47e5,
-grad_l2 = 1.01e6 → not stationary; a 50-eval rerun ends `budget_exhausted`. Production
+grad_l2 = 1.01e6 → not stationary; a 50-eval rerun ends `budget_exhausted`. Direct gradient
+probe on the production checkpoint (workstation diagnostic run): grad_inf = 3.20e5,
+grad_l2 = 1.50e6 → not stationary, 50-eval rerun also `budget_exhausted`. Production
 checkpoints: run 2 and run 3 ledgers report `converged=False` with 93.7%/97.6% weighted-loss
 drops → also not stationary. **Verdict: L-BFGS has not genuinely converged in any run to
 date**; post-fix reporting is honest, and no historical run actually increased its loss, so
@@ -135,7 +158,9 @@ Local diagnostic checkpoint:
         --ckpt /Users/manitvig/.hermes/cache/scratch/replica_diag/paper_replica_both.pt \
         --out runs/noise_diagnosis
 
-Production checkpoint (workstation; resolves H1 vs H2 decomposition):
+Production checkpoint (workstation; resolves H1 vs H2 decomposition). Executed 2026-12-30 on
+the workstation; its outputs live at `runs\noise_diagnosis_prod` on that machine and the
+numbers in §3 are from that run:
 
     set BEAM_SCRATCH=runs\paper_replica_model
     python scripts/diagnose_noise_sensitivity.py --ckpt runs\paper_replica_model\paper_replica_both.pt --out runs\noise_diagnosis_prod
