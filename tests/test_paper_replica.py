@@ -219,6 +219,19 @@ def test_checkpoint_resume_equivalence(tmp_path):
 SEED_FIXTURE = 2026
 
 
+def test_lbfgs_convergence_status_classification():
+    """A worsening loss must never classify as convergence (historical drop<=tol bug)."""
+    s = pr.lbfgs_convergence_status(10.0, 12.0, 10.0, 1e-9, 1e-9, 50, 100)
+    assert s['status'] == 'loss_increased' and not s['converged']
+    s = pr.lbfgs_convergence_status(10.0, 9.9999999, 9.9999999, 1e-8, 1e-8, 50, 100)
+    assert s['status'] == 'converged_stationary' and s['converged']
+    s = pr.lbfgs_convergence_status(10.0, 5.0, 5.0, 1.0, 1.0, 100, 100)
+    assert s['status'] == 'budget_exhausted' and not s['converged']
+    assert s['budget_exhausted']
+    s = pr.lbfgs_convergence_status(10.0, 9.99999, 9.99999, 1.0, 1.0, 30, 100)
+    assert s['status'] == 'stalled_or_line_search_failed' and not s['converged']
+
+
 def test_collocation_and_load_cases_determinism():
     """sample_collocation is deterministic; load_cases yields the case keys eval needs."""
     if not DENSE.exists():

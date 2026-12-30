@@ -355,6 +355,16 @@ that price. Cross-device reproducibility: 1650S gated at 37,515 Adam iterations 
 37,501, and final lambda means agree within ~0.5% (196.6/145.5/164.8/220.9/91.4 vs
 197.1/145.2/164.6/220.8/91.5).
 
+**Replica run 3b (2026-12-29, workstation, L-BFGS continuation from the restored
+checkpoint):** 3,425 closure evals (stopped by torch's internal tolerances; the conservative
+relative-drop criterion still reports converged=False, rel drop 3.27e-1), weighted loss
+2.11e4 -> 1.42e4; checkpoint re-saved. Clean held-out improved to **0.0156 disp / 0.0737
+stress** (from 0.0293/0.0805): the truncated refinement stage was leaving real accuracy on
+the table, displacement nearly halved. Load recovery unchanged within case scatter
+(6.8-11.7% vs 5.7-12.7% before), i.e. the inverse-problem error is not optimizer-
+truncation-limited. The gap to extended-arch e22 (0.0069/0.0543) narrows but persists: the
+omitted supervised field loss still matters.
+
 **Open:** with e23-e27 closed, every scalar lever on the frozen architecture is exhausted
 (mesh density, sample count/split, schedule length, loss weighting, capacity, lr schedule).
 The graph-operator arm (FUTURE_SCOPE Sec 3) now has both a clean target - beat 0.054
