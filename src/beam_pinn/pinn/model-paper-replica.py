@@ -97,6 +97,8 @@ def edge_quadrature(y, f, method='simpson'):
     f = torch.as_tensor(f, dtype=torch.float64)
     if y.ndim != 1 or y.shape[0] != f.shape[0]:
         raise ValueError('y and f must be matching 1-D tensors')
+    # edge sets are tiny; canonicalise to y's device so CPU coords + CUDA stresses work
+    f = f.to(y.device)
     n = y.shape[0]
     if n < 2:
         raise ValueError('need at least two edge nodes')
@@ -109,7 +111,7 @@ def edge_quadrature(y, f, method='simpson'):
         if not torch.allclose(torch.diff(y), torch.full((n - 1,), float(dy), dtype=y.dtype),
                               rtol=1e-6, atol=1e-12):
             raise ValueError('edge nodes are not uniformly spaced')
-        w = torch.ones(n, dtype=torch.float64)
+        w = torch.ones(n, dtype=torch.float64, device=f.device)
         w[1:-1:2] = 4.0
         w[2:-1:2] = 2.0
         return float((w * f).sum()) * float(dy) / 3.0
@@ -547,8 +549,9 @@ def load_recovery_from_stress(coords, sxy_edge, thickness, method='simpson'):
     t = sigma . n_hat with n_hat = (1, 0) gives t_y = sxy; F = int t_y dy * thickness.
     `coords` are the (x, y) edge nodes (complete edge, corners included), sorted or not.
     """
-    coords = torch.as_tensor(coords, dtype=torch.float64)
-    sxy_edge = torch.as_tensor(sxy_edge, dtype=torch.float64)
+    # edge sets are tiny: evaluate the quadrature on CPU regardless of caller device
+    coords = torch.as_tensor(coords, dtype=torch.float64).cpu()
+    sxy_edge = torch.as_tensor(sxy_edge, dtype=torch.float64).cpu()
     if sxy_edge.ndim == 2:
         if sxy_edge.shape[1] != 3:
             raise ValueError('stress block must have 3 columns (sx, sy, sxy)')

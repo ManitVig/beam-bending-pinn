@@ -21,6 +21,8 @@ import os
 import time
 from pathlib import Path
 
+import numpy as np
+
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -58,36 +60,45 @@ def main():
     print(f'[local] dataset={DATASET} train={len(train_cases)} val={len(val_cases)} '
           f'collocation={collocation.shape} device={DEVICE}', flush=True)
 
-    model = pr.PaperReplicaModel(num_sensors=3, hidden_layers=6, width=30,
-                                 E=train_cases[0]['E'], nu=train_cases[0]['nu'],
-                                 L=train_cases[0]['L'], H=train_cases[0]['H'],
-                                 t=train_cases[0]['t'],
-                                 residual_scaling=ns['RESIDUAL_SCALING'])
-    model.fit_normalization([c['sensor_strain'] for c in train_cases],
-                            [c['field_targets'] for c in train_cases])
-    model.prepare(train_cases, seed=SEED)
-    model = model.to(DEVICE)
-
-    t0 = time.time()
-    resume_file = ns['SCRATCH'] / f'paper_replica_{DATASET}_resume.pt'
-    status = pr.train_paper_replica(
-        model, train_cases, device=DEVICE, epochs=ns['MAX_ADAM_ITERS'],
-        adam_target=ns['ADAM_TARGET'], adam_lr=ns['ADAM_LR'], lambda_lr=ns['LAMBDA_LR'],
-        lbfgs_max_iter=ns['LBFGS_MAX_ITER'], log_every=ns['LOG_EVERY'], seed=SEED,
-        lbfgs_rel_tol=ns['LBFGS_REL_TOL'],
-        checkpoint_every=ns['CHECKPOINT_EVERY'] or 0,
-        resume_path=str(resume_file) if ns['RESUME'] else None)
-    seconds = time.time() - t0
-    print(f'[local] training done in {seconds:.1f} s; adam_iters={status["adam_iters"]} '
-          f'gate={status["gate"]}', flush=True)
-    if status['gate'] != 'ok':
-        print('*** FAILED CONVERGENCE GATE: Adam cap reached without meeting the '
-              f'unweighted target {ns["ADAM_TARGET"]}; results are NOT a paper-gate '
-              'convergence. ***', flush=True)
-
     ckpt = ns['SCRATCH'] / f'paper_replica_{DATASET}.pt'
-    model.save(ckpt)
-    print('[local] checkpoint saved:', ckpt, flush=True)
+    eval_only = bool(os.environ.get('REPLICA_EVAL_ONLY'))
+    if eval_only:
+        if not ckpt.exists():
+            raise SystemExit(f'[local] REPLICA_EVAL_ONLY set but no checkpoint at {ckpt}')
+        model = pr.PaperReplicaModel.load(ckpt, map_location=DEVICE)
+        status = None
+        seconds = 0.0
+        print('[local] eval-only mode: loaded checkpoint', ckpt, flush=True)
+    else:
+        model = pr.PaperReplicaModel(num_sensors=3, hidden_layers=6, width=30,
+                                     E=train_cases[0]['E'], nu=train_cases[0]['nu'],
+                                     L=train_cases[0]['L'], H=train_cases[0]['H'],
+                                     t=train_cases[0]['t'],
+                                     residual_scaling=ns['RESIDUAL_SCALING'])
+        model.fit_normalization(np.stack([c['sensor_strain'] for c in train_cases]),
+                                np.stack([c['field_targets'] for c in train_cases]))
+        model.prepare(train_cases, seed=SEED)
+        model = model.to(DEVICE)
+
+        t0 = time.time()
+        resume_file = ns['SCRATCH'] / f'paper_replica_{DATASET}_resume.pt'
+        status = pr.train_paper_replica(
+            model, train_cases, device=DEVICE, epochs=ns['MAX_ADAM_ITERS'],
+            adam_target=ns['ADAM_TARGET'], adam_lr=ns['ADAM_LR'], lambda_lr=ns['LAMBDA_LR'],
+            lbfgs_max_iter=ns['LBFGS_MAX_ITER'], log_every=ns['LOG_EVERY'], seed=SEED,
+            lbfgs_rel_tol=ns['LBFGS_REL_TOL'],
+            checkpoint_every=ns['CHECKPOINT_EVERY'] or 0,
+            resume_path=str(resume_file) if ns['RESUME'] else None)
+        seconds = time.time() - t0
+        print(f'[local] training done in {seconds:.1f} s; adam_iters={status["adam_iters"]} '
+              f'gate={status["gate"]}', flush=True)
+        if status['gate'] != 'ok':
+            print('*** FAILED CONVERGENCE GATE: Adam cap reached without meeting the '
+                  f'unweighted target {ns["ADAM_TARGET"]}; results are NOT a paper-gate '
+                  'convergence. ***', flush=True)
+
+        model.save(ckpt)
+        print('[local] checkpoint saved:', ckpt, flush=True)
 
     results = {}
     for ch in EVAL_NOISE:
@@ -103,6 +114,7 @@ def main():
                   f'-> rel err {rel * 100:.3f}%', flush=True)
 
     row = {'name': f'paper_replica_{DATASET}_local',
+           'mode': 'eval_only' if eval_only else 'train',
            'cfg': {'dataset': DATASET, 'n_collocation': N_COLLOCATION,
                    'residual_scaling': ns['RESIDUAL_SCALING'], 'adam_target': ns['ADAM_TARGET'],
                    'adam_lr': ns['ADAM_LR'], 'lambda_lr': ns['LAMBDA_LR'],
@@ -111,7 +123,8 @@ def main():
                    'quadrature': QUADRATURE, 'noisy_eval': ns['NOISY_EVAL'],
                    'runner': 'scripts/run_replica_local.py'},
            'seconds': round(seconds, 1),
-           'status': {k: v for k, v in status.items() if k != 'history'},
+           'status': ({k: v for k, v in status.items() if k != 'history'} if status
+                      else {'gate': 'eval_only_from_checkpoint'}),
            'lambda_report': {k: list(v) for k, v in model.lambda_report().items()},
            'results': {ch: {'pooled': r['pooled'], 'per_case': r['per_case'],
                             'load_recovery': r['load_recovery']}
