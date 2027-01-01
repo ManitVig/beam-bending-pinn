@@ -195,6 +195,31 @@ def test_convergence_gate_reporting():
     assert all(not p.requires_grad for p in model2.lam_params())
 
 
+def test_lbfgs_nonfinite_guard_aborts_and_reports():
+    """A non-finite objective must abort L-BFGS with an explicit stop reason instead of
+    stepping on NaN until the budget and corrupting the run."""
+    cases = synthetic_cases(n=1, n_col=16)
+    model = fitted_model(cases)
+    original = model.calculate_losses
+    calls = {'n': 0}
+
+    def nan_after_some_calls(cases_arg):
+        calls['n'] += 1
+        if calls['n'] <= 4:  # Adam phase and first L-BFGS evals stay finite
+            return original(cases_arg)
+        nan = torch.tensor(float('nan'))
+        return nan, {'total': nan}
+
+    model.calculate_losses = nan_after_some_calls
+    status = pr.train_paper_replica(model, cases, device='cpu', epochs=3, adam_target=1e30,
+                                    lbfgs_max_iter=50, log_every=0, verbose=False)
+    assert status['lbfgs_nonfinite'] is True
+    assert status['lbfgs']['stop_reason'] == 'loss_nonfinite'
+    assert status['lbfgs']['status'] == 'loss_nonfinite'
+    assert status['lbfgs_converged'] is False
+    assert status['lbfgs_evals'] < 50  # aborted before the iteration budget
+
+
 def test_checkpoint_resume_equivalence(tmp_path):
     """A resumed run must land on the same parameters as an uninterrupted one."""
     cases = synthetic_cases(n=1, n_col=16)

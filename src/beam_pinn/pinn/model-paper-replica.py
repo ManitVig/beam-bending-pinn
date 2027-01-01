@@ -367,6 +367,16 @@ def lbfgs_convergence_status(loss_start, loss_final, loss_best, grad_inf, grad_l
             'torch_tolerances': {'tolerance_grad': tol_grad, 'tolerance_change': tol_change}}
 
 
+class NonFiniteLossError(RuntimeError):
+    """Raised from an L-BFGS closure when the objective becomes non-finite.
+
+    torch.optim.LBFGS runs with line_search_fn=None by default (fixed-step moves), so a
+    stiff loss can overshoot into non-finite parameters; without a guard every later
+    closure eval is NaN and the run silently corrupts the checkpoint. Raising from the
+    closure aborts the optimizer at the first non-finite eval.
+    """
+
+
 def _lbfgs_stop_reason(opt, model, cases, conv, tol_grad, tol_change):
     """Attribute torch LBFGS's internal stopping condition after a run.
 
@@ -377,6 +387,8 @@ def _lbfgs_stop_reason(opt, model, cases, conv, tol_grad, tol_change):
     training run: any failure degrades to an 'unattributed' string.
     """
     status = conv['status']
+    if status == 'loss_nonfinite':
+        return 'loss_nonfinite'
     if status == 'budget_exhausted':
         return 'iteration_budget'
     if status == 'converged_stationary':
@@ -498,6 +510,9 @@ def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e
     def closure():
         opt_theta.zero_grad(set_to_none=True)
         loss, _ = model.calculate_losses(train_cases)
+        if not torch.isfinite(loss):
+            losses.append(float('nan'))
+            raise NonFiniteLossError('L-BFGS objective became non-finite')
         loss.backward()
         losses.append(float(loss.detach()))
         return loss
@@ -507,7 +522,11 @@ def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e
                               tolerance_change=LBFGS_TOL_CHANGE)
     total, _ = model.calculate_losses(train_cases)
     lbfgs_loss_start = float(total.detach())
-    lbfgs.step(closure)
+    lbfgs_nonfinite = False
+    try:
+        lbfgs.step(closure)
+    except NonFiniteLossError:
+        lbfgs_nonfinite = True
     lbfgs_loss_end = losses[-1] if losses else lbfgs_loss_start
     lbfgs_loss_best = min(losses) if losses else lbfgs_loss_start
     grads = [pp.grad for pp in model.theta_params() if pp.grad is not None]
@@ -516,6 +535,9 @@ def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e
     conv = lbfgs_convergence_status(lbfgs_loss_start, lbfgs_loss_end, lbfgs_loss_best,
                                     grad_inf, grad_l2, len(losses), lbfgs_max_iter,
                                     rel_tol=lbfgs_rel_tol)
+    if lbfgs_nonfinite:
+        conv['status'] = 'loss_nonfinite'
+        conv['converged'] = False
     conv['stop_reason'] = _lbfgs_stop_reason(lbfgs, model, train_cases, conv,
                                              LBFGS_TOL_GRAD, LBFGS_TOL_CHANGE)
     conv['loss_trace_tail'] = [float(v) for v in losses[-12:]]
@@ -533,7 +555,8 @@ def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e
             'unweighted_at_freeze': history[-1][2] if history else None,
             'lbfgs_converged': lbfgs_converged, 'lbfgs_evals': len(losses),
             'lbfgs_loss_start': lbfgs_loss_start, 'lbfgs_loss_end': lbfgs_loss_end,
-            'lbfgs_rel_drop': conv['relative_drop'], 'lbfgs': conv, 'history': history}
+            'lbfgs_rel_drop': conv['relative_drop'], 'lbfgs': conv,
+            'lbfgs_nonfinite': lbfgs_nonfinite, 'history': history}
 
 
 def sample_collocation(L, H, n_collocation, seed=2026):
@@ -617,6 +640,9 @@ def continue_lbfgs(model, train_cases, max_iter=2000, rel_tol=1e-3, verbose=True
             if p.grad is not None:
                 p.grad = None
         loss, _ = model.calculate_losses(train_cases)
+        if not torch.isfinite(loss):
+            losses.append(float('nan'))
+            raise NonFiniteLossError('L-BFGS objective became non-finite')
         loss.backward()
         losses.append(float(loss.detach()))
         return loss
@@ -625,7 +651,11 @@ def continue_lbfgs(model, train_cases, max_iter=2000, rel_tol=1e-3, verbose=True
                             tolerance_grad=LBFGS_TOL_GRAD, tolerance_change=LBFGS_TOL_CHANGE)
     loss0, _ = model.calculate_losses(train_cases)
     start = float(loss0.detach())
-    opt.step(closure)
+    nonfinite = False
+    try:
+        opt.step(closure)
+    except NonFiniteLossError:
+        nonfinite = True
     end = losses[-1] if losses else start
     best = min(losses) if losses else start
     grads = [pp.grad for pp in model.theta_params() if pp.grad is not None]
@@ -633,6 +663,9 @@ def continue_lbfgs(model, train_cases, max_iter=2000, rel_tol=1e-3, verbose=True
     grad_l2 = float(torch.sqrt(sum((g ** 2).sum() for g in grads))) if grads else float('inf')
     conv = lbfgs_convergence_status(start, end, best, grad_inf, grad_l2, len(losses),
                                     max_iter, rel_tol=rel_tol)
+    if nonfinite:
+        conv['status'] = 'loss_nonfinite'
+        conv['converged'] = False
     conv['stop_reason'] = _lbfgs_stop_reason(opt, model, train_cases, conv,
                                              LBFGS_TOL_GRAD, LBFGS_TOL_CHANGE)
     conv['loss_trace_tail'] = [float(v) for v in losses[-12:]]
@@ -644,7 +677,8 @@ def continue_lbfgs(model, train_cases, max_iter=2000, rel_tol=1e-3, verbose=True
               f'converged={conv["converged"]}', flush=True)
     return {'lbfgs_converged': conv['converged'], 'lbfgs_evals': len(losses),
             'lbfgs_loss_start': start, 'lbfgs_loss_end': end,
-            'lbfgs_rel_drop': conv['relative_drop'], 'lbfgs': conv}
+            'lbfgs_rel_drop': conv['relative_drop'], 'lbfgs': conv,
+            'lbfgs_nonfinite': nonfinite}
 
 
 def load_recovery_from_stress(coords, sxy_edge, thickness, method='simpson'):

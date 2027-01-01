@@ -97,8 +97,12 @@ def main():
                   f'unweighted target {ns["ADAM_TARGET"]}; results are NOT a paper-gate '
                   'convergence. ***', flush=True)
 
-        model.save(ckpt)
-        print('[local] checkpoint saved:', ckpt, flush=True)
+        if status.get('lbfgs_nonfinite'):
+            print('*** L-BFGS aborted on a non-finite loss (stop_reason=loss_nonfinite); '
+                  'checkpoint NOT saved. ***', flush=True)
+        else:
+            model.save(ckpt)
+            print('[local] checkpoint saved:', ckpt, flush=True)
 
     results = {}
     for ch in EVAL_NOISE:
