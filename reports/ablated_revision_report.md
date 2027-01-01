@@ -124,6 +124,17 @@ undertrained smoke runs (clean 1.0708 vs stored-3% 1.0576 vs independent compone
 not accuracy. The production run and the robustness verdict against the stored channel and
 the independent component-wise experiment remain for the user to launch and evaluate.
 
+## 9. Postscript - first production evaluation (2026-12-30/31, workstation)
+
+The primary two-component run completed (gate ok at 34,603 Adam iterations; L-BFGS
+stopped_early, audited converged=False). Held-out: clean 0.0218/0.0699; stored 3%-noise
+channel 0.0466/0.1473 (replica: 5.5583/28.0291); independent component-wise 3% noise
+(5 seeds) 0.0245 +/- 0.0025 / 0.0769 +/- 0.0019. The robustness question is therefore
+answered with numbers: the ablation removes the distribution-shift blow-up and degrades
+gracefully under both noise models; clean accuracy stays within case scatter of the replica
+on stress (0.0699 vs 0.0737) and slightly worse on disp (0.0218 vs 0.0156). Full record in
+FUTURE_SCOPE.md section 8.
+
 ## Process note
 
 Module and test revisions were routed through Codex CLI per the project convention. One

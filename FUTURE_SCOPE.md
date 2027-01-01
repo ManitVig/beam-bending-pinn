@@ -365,6 +365,23 @@ the table, displacement nearly halved. Load recovery unchanged within case scatt
 truncation-limited. The gap to extended-arch e22 (0.0069/0.0543) narrows but persists: the
 omitted supervised field loss still matters.
 
+**Ablation run (2026-12-30/31, workstation 1650S, AblatedModel primary two-component
+configuration, both.h5 20/4, 2,334 collocation points, min-max scaling):** Adam gate met at
+34,603 iterations (unweighted 5.999e-4; 66,435 s ~ 18.5 h on the 1650S); L-BFGS stopped
+early at 12,210 closure evals on torch's internal tolerances (weighted loss 7.62e5 ->
+9.05e3, rel drop 98.8%, grad_inf 3.58e5) and the audited classifier reports
+converged=False - budget not exhausted but gradient not stationary. Held-out results:
+clean **0.0218 disp / 0.0699 stress** vs replica 0.0156/0.0737, i.e. comparable clean
+accuracy with six of nine sensor features deleted; stored 3%-noise channel
+**0.0466/0.1473** vs replica 5.5583/28.0291 - the 356x/380x distribution-shift blow-up is
+eliminated, leaving only 2.1x clean degradation; independent per-feature component-wise 3%
+noise (5 fixed seeds, training-only sigmas): **0.0245 +/- 0.0025 disp / 0.0769 +/- 0.0019
+stress**, 1.1x clean. Load recovery: clean 4.5-8.7%; stored 3% 4.0-46.8% (worst case_013,
+where the small-signal eyy feature at 0.9L receives 28% of its own std under global-RMS
+noise scaling); no sign inversions and no 10^4%-class outliers anywhere. Verdict: removing
+the zero-signal exy input removes the shift blow-up (reports/noise_sensitivity_diagnosis.md);
+the residual stored-channel sensitivity lives on the small-signal eyy feature, not on exy.
+
 **Open:** with e23-e27 closed, every scalar lever on the frozen architecture is exhausted
 (mesh density, sample count/split, schedule length, loss weighting, capacity, lr schedule).
 The graph-operator arm (FUTURE_SCOPE Sec 3) now has both a clean target - beat 0.054

@@ -367,6 +367,47 @@ def lbfgs_convergence_status(loss_start, loss_final, loss_best, grad_inf, grad_l
             'torch_tolerances': {'tolerance_grad': tol_grad, 'tolerance_change': tol_change}}
 
 
+def _lbfgs_stop_reason(opt, model, cases, conv, tol_grad, tol_change):
+    """Attribute torch LBFGS's internal stopping condition after a run.
+
+    Mirrors the checks in torch/optim/lbfgs.py `_step` (directional derivative vs
+    -tolerance_change, gradient tolerance, parameter step |d*t| vs tolerance_change,
+    function change |loss - prev_loss| vs tolerance_change) using the optimizer state
+    torch retains after the run (d, t, prev_loss). Attribution must never break the
+    training run: any failure degrades to an 'unattributed' string.
+    """
+    status = conv['status']
+    if status == 'budget_exhausted':
+        return 'iteration_budget'
+    if status == 'converged_stationary':
+        return 'gradient_tolerance'
+    if status == 'loss_increased':
+        return 'loss_increase'
+    if status == 'stalled_or_line_search_failed':
+        return 'stalled_or_line_search_failed'
+    state = next((s for s in opt.state.values()
+                  if isinstance(s, dict) and 'prev_loss' in s and 'd' in s), None)
+    if state is None:
+        return 'unattributed_no_state'
+    try:
+        for p in model.theta_params():
+            p.grad = None
+        loss, _ = model.calculate_losses(cases)
+        loss.backward()
+        g = torch.cat([p.grad.reshape(-1) for p in model.theta_params()])
+        d = state['d'].to(g.dtype)
+        t = state['t']
+        if float(g.dot(d)) > -tol_change:
+            return 'directional_derivative_not_descent'
+        if float((d * t).abs().max()) <= tol_change:
+            return 'parameter_step_below_tolerance_change'
+        if abs(float(loss.detach()) - float(state['prev_loss'])) < tol_change:
+            return 'function_change_below_tolerance_change'
+        return 'unattributed'
+    except Exception as exc:  # pragma: no cover - defensive
+        return f'unattributed_error:{type(exc).__name__}'
+
+
 def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e-4,
                         adam_lr=5e-4, lambda_lr=5e-3, lbfgs_max_iter=500, log_every=100,
                         seed=2026, lbfgs_rel_tol=1e-3, verbose=True,
@@ -475,11 +516,15 @@ def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e
     conv = lbfgs_convergence_status(lbfgs_loss_start, lbfgs_loss_end, lbfgs_loss_best,
                                     grad_inf, grad_l2, len(losses), lbfgs_max_iter,
                                     rel_tol=lbfgs_rel_tol)
+    conv['stop_reason'] = _lbfgs_stop_reason(lbfgs, model, train_cases, conv,
+                                             LBFGS_TOL_GRAD, LBFGS_TOL_CHANGE)
+    conv['loss_trace_tail'] = [float(v) for v in losses[-12:]]
     lbfgs_converged = conv['converged']
     if verbose:
         print(f'[replica] L-BFGS done ({len(losses)} closure evals); loss '
               f'{lbfgs_loss_start:.4e} -> {lbfgs_loss_end:.4e} (rel drop '
               f'{conv["relative_drop"]:.2e}); status={conv["status"]} '
+              f'stop_reason={conv["stop_reason"]} '
               f'grad_inf={grad_inf:.3e}; converged={lbfgs_converged}; lambda means='
               f'{ {k: round(v[0], 3) for k, v in model.lambda_report().items()} }', flush=True)
     return {'adam_converged': adam_converged, 'adam_iters': adam_iters,
@@ -588,10 +633,14 @@ def continue_lbfgs(model, train_cases, max_iter=2000, rel_tol=1e-3, verbose=True
     grad_l2 = float(torch.sqrt(sum((g ** 2).sum() for g in grads))) if grads else float('inf')
     conv = lbfgs_convergence_status(start, end, best, grad_inf, grad_l2, len(losses),
                                     max_iter, rel_tol=rel_tol)
+    conv['stop_reason'] = _lbfgs_stop_reason(opt, model, train_cases, conv,
+                                             LBFGS_TOL_GRAD, LBFGS_TOL_CHANGE)
+    conv['loss_trace_tail'] = [float(v) for v in losses[-12:]]
     if verbose:
         print(f'[replica] continued L-BFGS ({len(losses)} closure evals); loss '
               f'{start:.4e} -> {end:.4e} (rel drop {conv["relative_drop"]:.2e}); '
-              f'status={conv["status"]} grad_inf={grad_inf:.3e}; '
+              f'status={conv["status"]} stop_reason={conv["stop_reason"]} '
+              f'grad_inf={grad_inf:.3e}; '
               f'converged={conv["converged"]}', flush=True)
     return {'lbfgs_converged': conv['converged'], 'lbfgs_evals': len(losses),
             'lbfgs_loss_start': start, 'lbfgs_loss_end': end,

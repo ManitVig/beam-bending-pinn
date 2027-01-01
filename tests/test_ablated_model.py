@@ -217,8 +217,12 @@ def test_lbfgs_report_fields():
     lbfgs = status['lbfgs']
     required = {'status', 'converged', 'relative_drop', 'loss_start', 'loss_final',
                 'grad_inf', 'grad_l2', 'closure_evals', 'max_iter',
-                'budget_exhausted', 'torch_tolerances'}
+                'budget_exhausted', 'torch_tolerances', 'stop_reason',
+                'loss_trace_tail'}
     assert required <= set(lbfgs)
+    assert isinstance(lbfgs['stop_reason'], str) and lbfgs['stop_reason']
+    assert isinstance(lbfgs['loss_trace_tail'], list)
+    assert all(isinstance(v, float) for v in lbfgs['loss_trace_tail'])
     assert lbfgs['status'] in {'loss_increased', 'converged_stationary',
                                'stalled_or_line_search_failed', 'budget_exhausted',
                                'stopped_early'}
