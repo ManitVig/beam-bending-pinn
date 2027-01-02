@@ -220,6 +220,21 @@ def test_lbfgs_nonfinite_guard_aborts_and_reports():
     assert status['lbfgs_evals'] < 50  # aborted before the iteration budget
 
 
+def test_lbfgs_line_search_modes_recorded_and_finite():
+    """The L-BFGS stage records its line-search mode; strong_wolfe (the default) keeps the
+    refinement finite, and the legacy no-line-search mode still runs."""
+    cases = synthetic_cases(n=1, n_col=16)
+    for mode in ('strong_wolfe', None):
+        model = fitted_model(cases)
+        status = pr.train_paper_replica(model, cases, device='cpu', epochs=3,
+                                        adam_target=1e30, lbfgs_max_iter=5, log_every=0,
+                                        verbose=False, lbfgs_line_search=mode)
+        assert status['lbfgs']['line_search'] == mode
+        assert not status['lbfgs_nonfinite']
+        if mode == 'strong_wolfe':
+            assert all(v == v for v in status['lbfgs']['loss_trace_tail'])
+
+
 def test_checkpoint_resume_equivalence(tmp_path):
     """A resumed run must land on the same parameters as an uninterrupted one."""
     cases = synthetic_cases(n=1, n_col=16)

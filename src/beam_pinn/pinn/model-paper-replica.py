@@ -423,7 +423,8 @@ def _lbfgs_stop_reason(opt, model, cases, conv, tol_grad, tol_change):
 def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e-4,
                         adam_lr=5e-4, lambda_lr=5e-3, lbfgs_max_iter=500, log_every=100,
                         seed=2026, lbfgs_rel_tol=1e-3, verbose=True,
-                        checkpoint_every=0, resume_path=None):
+                        checkpoint_every=0, resume_path=None,
+                        lbfgs_line_search='strong_wolfe'):
     """Paper Sec. 4 recipe: Adam(theta, 5e-4) + Adam-ascent(lambda, 5e-3) until the
     weight-excluding total loss <= adam_target, then freeze lambda and L-BFGS on theta.
 
@@ -519,7 +520,8 @@ def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e
 
     lbfgs = torch.optim.LBFGS(model.theta_params(), max_iter=lbfgs_max_iter,
                               history_size=100, tolerance_grad=LBFGS_TOL_GRAD,
-                              tolerance_change=LBFGS_TOL_CHANGE)
+                              tolerance_change=LBFGS_TOL_CHANGE,
+                              line_search_fn=lbfgs_line_search)
     total, _ = model.calculate_losses(train_cases)
     lbfgs_loss_start = float(total.detach())
     lbfgs_nonfinite = False
@@ -538,6 +540,7 @@ def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e
     if lbfgs_nonfinite:
         conv['status'] = 'loss_nonfinite'
         conv['converged'] = False
+    conv['line_search'] = lbfgs_line_search
     conv['stop_reason'] = _lbfgs_stop_reason(lbfgs, model, train_cases, conv,
                                              LBFGS_TOL_GRAD, LBFGS_TOL_CHANGE)
     conv['loss_trace_tail'] = [float(v) for v in losses[-12:]]
@@ -625,7 +628,8 @@ def load_cases(h5_path, names, collocation=None, train_noise='noise_0pct'):
     return cases
 
 
-def continue_lbfgs(model, train_cases, max_iter=2000, rel_tol=1e-3, verbose=True):
+def continue_lbfgs(model, train_cases, max_iter=2000, rel_tol=1e-3, verbose=True,
+                   lbfgs_line_search='strong_wolfe'):
     """Extend the frozen-weight L-BFGS stage from a restored checkpoint.
 
     The paper refines with L-BFGS until convergence; a session cap can truncate that stage.
@@ -648,7 +652,8 @@ def continue_lbfgs(model, train_cases, max_iter=2000, rel_tol=1e-3, verbose=True
         return loss
 
     opt = torch.optim.LBFGS(model.theta_params(), max_iter=max_iter, history_size=100,
-                            tolerance_grad=LBFGS_TOL_GRAD, tolerance_change=LBFGS_TOL_CHANGE)
+                            tolerance_grad=LBFGS_TOL_GRAD, tolerance_change=LBFGS_TOL_CHANGE,
+                            line_search_fn=lbfgs_line_search)
     loss0, _ = model.calculate_losses(train_cases)
     start = float(loss0.detach())
     nonfinite = False
@@ -666,6 +671,7 @@ def continue_lbfgs(model, train_cases, max_iter=2000, rel_tol=1e-3, verbose=True
     if nonfinite:
         conv['status'] = 'loss_nonfinite'
         conv['converged'] = False
+    conv['line_search'] = lbfgs_line_search
     conv['stop_reason'] = _lbfgs_stop_reason(opt, model, train_cases, conv,
                                              LBFGS_TOL_GRAD, LBFGS_TOL_CHANGE)
     conv['loss_trace_tail'] = [float(v) for v in losses[-12:]]
