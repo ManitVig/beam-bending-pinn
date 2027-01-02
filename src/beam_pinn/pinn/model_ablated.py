@@ -175,11 +175,17 @@ _COMPAT_FIELDS = ('input_components', 'sensor_scaling', 'num_sensors', 'hidden_l
 
 def _ckpt_config(path):
     ck = torch.load(path, map_location='cpu', weights_only=False)
-    return ck['config'] if isinstance(ck, dict) else {}
+    if isinstance(ck, dict) and isinstance(ck.get('config'), dict):
+        return ck['config']
+    return {}  # legacy resume bundles carry no provenance
 
 def assert_checkpoint_compatible(path, **intended):
     """Raise ValueError listing checkpoint fields that disagree with intended config."""
     cfg = _ckpt_config(path)
+    if not cfg:
+        print(f'[ablated] WARNING: {path} carries no recorded provenance (pre-provenance '
+              'bundle); skipping validation. Shape mismatches still fail at load.')
+        return True
     problems = []
     for key, want in intended.items():
         if key not in _COMPAT_FIELDS: continue

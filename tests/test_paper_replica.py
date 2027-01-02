@@ -235,6 +235,18 @@ def test_lbfgs_line_search_modes_recorded_and_finite():
             assert all(v == v for v in status['lbfgs']['loss_trace_tail'])
 
 
+def test_resume_bundle_records_config(tmp_path):
+    """Periodic Adam-phase resume bundles embed the model config for provenance checks."""
+    cases = synthetic_cases(n=1, n_col=16)
+    model = fitted_model(cases)
+    resume = tmp_path / 'resume.pt'
+    pr.train_paper_replica(model, cases, device='cpu', epochs=2, adam_target=1e-30,
+                           lbfgs_max_iter=1, log_every=0, verbose=False,
+                           checkpoint_every=1, resume_path=str(resume))
+    ck = torch.load(resume, map_location='cpu', weights_only=False)
+    assert isinstance(ck.get('config'), dict) and ck['config']
+
+
 def test_checkpoint_resume_equivalence(tmp_path):
     """A resumed run must land on the same parameters as an uninterrupted one."""
     cases = synthetic_cases(n=1, n_col=16)

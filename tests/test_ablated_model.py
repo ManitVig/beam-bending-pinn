@@ -209,6 +209,22 @@ def test_incompatible_resume_rejected(tmp_path):
         ab.assert_checkpoint_compatible(path, seed=5)
 
 
+def test_resume_bundle_provenance(tmp_path):
+    """Legacy resume bundles (no config key) pass with a warning; new ones validate."""
+    legacy = tmp_path / 'legacy_resume.pt'
+    torch.save({'model': {}, 'it': 0}, legacy)
+    assert ab.assert_checkpoint_compatible(legacy, input_components=('exx', 'eyy')) is True
+    new = tmp_path / 'new_resume.pt'
+    torch.save({'model': {}, 'it': 0,
+                'config': {'input_components': ['exx'], 'sensor_scaling': 'minmax',
+                           'num_sensors': 3, 'hidden_layers': 6, 'width': 30,
+                           'dataset_name': 'both', 'train_names': ['a'], 'val_names': ['b'],
+                           'seed': 2026}}, new)
+    with pytest.raises(ValueError):
+        ab.assert_checkpoint_compatible(new, input_components=('exx', 'eyy'))
+    assert ab.assert_checkpoint_compatible(new, input_components=('exx',)) is True
+
+
 def test_lbfgs_report_fields():
     model, cases = make_model()
     status = ab.train_paper_replica(model, cases, device='cpu', epochs=4,

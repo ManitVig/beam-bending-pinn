@@ -493,7 +493,8 @@ def train_paper_replica(model, train_cases, device, epochs=20000, adam_target=6e
                         'opt_theta': opt_theta.state_dict(),
                         'opt_lambda': opt_lambda.state_dict(),
                         'it': it, 'history': history,
-                        'adam_converged': adam_converged, 'adam_iters': adam_iters},
+                        'adam_converged': adam_converged, 'adam_iters': adam_iters,
+                        'config': model.config},
                        resume_path)
             if verbose:
                 print(f'[replica] checkpoint at iter {it + 1} -> {resume_path}', flush=True)
